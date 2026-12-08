@@ -1,0 +1,40 @@
+# Generated flight logs, scorecards and reports
+runs/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Simulator and ground station droppings
+*.tlog
+*.tlog.raw
+*.log
+eeprom.bin
+mav.parm
+terrain/
+
+# Firmware build output
+hil_bridge/firmware/**/build/
+*.elf
+*.hex
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local environment files
+.env
+.env.*

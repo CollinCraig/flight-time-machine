@@ -1,0 +1,25 @@
+# A short hover with a reduced log set, small enough to keep as a test fixture.
+#   ftm replay --mission examples/missions/hover_small_log.yaml --out hover.bin
+name: hover-small-log
+takeoff_alt_m: 5.0
+speed_ms: 3.0
+waypoints:
+  - {t: 12.0, north: 4.0, east: 0.0, alt: 5.0}
+  - {t: 18.0, north: 0.0, east: 0.0, alt: 5.0}
+end: {t: 24.0, action: land}
+startup_params:
+  SIM_FRM_BAT_VOLT: 16.8
+  SIM_FRM_BAT_CAP: 5.2
+  SIM_FRM_BAT_RES: 0.024
+  BATT_CAPACITY: 5200
+  BATT_LOW_VOLT: 14.4
+  BATT_CRT_VOLT: 14.0
+  MOT_BAT_VOLT_MAX: 16.8
+  MOT_BAT_VOLT_MIN: 13.2
+  SIM_VIB_FREQ_X: 60
+  SIM_VIB_FREQ_Y: 80
+  SIM_VIB_FREQ_Z: 110
+  SIM_ACC1_RND: 1.5
+  SIM_ACC2_RND: 1.5
+  # ATTITUDE_MED + GPS + CTUN + IMU + CURRENT: no fast IMU record, so the file stays small.
+  LOG_BITMASK: 662

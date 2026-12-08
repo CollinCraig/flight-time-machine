@@ -1,0 +1,9 @@
+{"t": 1700000000.000, "type": "timesync", "fc_boot_ms": 41250.0}
+{"t": 1700000000.050, "type": "frame", "frame_id": 1201, "t_capture": 1700000000.012}
+{"t": 1700000000.100, "type": "frame", "frame_id": 1202, "t_capture": 1700000000.061}
+{"t": 1700000000.101, "type": "landing_target", "x": 0.42, "y": -0.18, "confidence": 0.91}
+{"t": 1700000000.150, "type": "frame", "frame_id": 1203, "t_capture": 1700000000.110}
+{"t": 1700000000.200, "type": "frame", "frame_id": 1205, "t_capture": 1700000000.163}
+{"t": 1700000000.201, "type": "landing_target", "x": 0.40, "y": -0.17, "confidence": 0.93}
+{"t": 1700000001.000, "type": "timesync", "fc_boot_ms": 42250.1}
+{"t": 1700000002.000, "type": "timesync", "fc_boot_ms": 43250.0}

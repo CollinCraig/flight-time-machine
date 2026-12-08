@@ -1,0 +1,16 @@
+# A custom fault profile: a compass offset together with a lossy, slow telemetry link.
+#   ftm inject --log flight.bin --profile examples/faults/compass_offset_lossy_link.yaml --out candidate.bin
+description: Compass X offset of 150 mGauss with 40 percent packet loss and 300 ms of latency.
+onset_after_arm_s: 25        # seconds after arming, on the autopilot clock
+duration_s: 10
+# Each alternative is tried in order; the first one whose parameters exist on the vehicle is used.
+alternatives:
+  - delta: {SIM_MAG1_OFS_X: 150, SIM_MAG2_OFS_X: 150, SIM_MAG3_OFS_X: 150}   # Copter 4.x
+  - delta: {SIM_MAG_OFS_X: 150}                                               # older releases
+link:
+  drop_rate: 0.4             # fraction of MAVLink messages lost while the fault is active
+  latency_ms: 300            # added one-way delay
+  seed: 42                   # same seed, same losses
+  direction: both            # both, uplink or downlink
+resume_guided: true          # go back to GUIDED and the last target once the fault clears
+recovery_settle_s: 3

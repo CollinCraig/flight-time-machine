@@ -1,0 +1,14 @@
+# Scorecard threshold overrides for a small, stiff quadcopter.
+#   ftm analyze flight.bin --thresholds examples/thresholds/small_quad.yaml
+# Only the values listed here change; everything else keeps its default.
+vibration:
+  accel_rms_ms2: {warn: 2.0, fail: 4.0}
+  clip_count: {warn: 1, fail: 20}
+tracking:
+  roll_rmse_deg: {warn: 2.0, fail: 4.0}
+  pitch_rmse_deg: {warn: 2.0, fail: 4.0}
+  alt_rmse_m: {warn: 0.3, fail: 1.0}
+landing:
+  cep50_cm: {warn: 30, fail: 100}
+battery:
+  pack_ir_mohm: {warn: 30, fail: 50}

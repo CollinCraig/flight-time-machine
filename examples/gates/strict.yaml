@@ -1,0 +1,10 @@
+# Tighter regression gates than the defaults.
+#   ftm diff baseline.bin candidate.bin --gates examples/gates/strict.yaml
+# "max" is an absolute limit on the candidate. "max_increase" is how much worse than the
+# baseline the candidate may be.
+ekf_max_innovation_ratio: {max: 0.5, max_increase: 0.2}
+ekf_failsafes: {max: 0}
+ekf_position_lost_s: {max: 0.0}
+recovery_time_s: {max: 5.0}
+alt_overshoot_m: {max: 0.5, max_increase: 0.2}
+landing_cep_cm: {max: 30.0, max_increase: 10.0}

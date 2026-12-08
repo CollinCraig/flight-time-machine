@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flight-time-machine"
+version = "0.1.0"
+description = "Post-flight health scorecard, deterministic flight-to-SITL/HIL replay and fault-injection runner, and UNO R4 HIL serial bridge for ArduPilot and PX4 logs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Collin Craig" }]
+keywords = ["ardupilot", "px4", "sitl", "hil", "dataflash", "ulog", "flight-log", "fault-injection"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pymavlink>=2.4.40",
+    "pyulog>=1.1",
+    "pyyaml>=6.0",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ftm = "flight_time_machine.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flight_time_machine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "sitl: needs a live ArduCopter SITL binary (set FTM_ARDUCOPTER_BIN)",
+]

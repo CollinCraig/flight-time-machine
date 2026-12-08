@@ -1,0 +1,6 @@
+# Battery sag: the resting pack voltage steps down by 2.0 V for 15 s.
+#   ftm inject --mission nominal-box --profile examples/faults/battery_step_sag.yaml --out sag.bin
+description: Resting pack voltage steps down by 2.0 V, then recovers.
+onset_after_arm_s: 20
+duration_s: 15
+delta: {SIM_BATT_VOLTAGE: -2.0}

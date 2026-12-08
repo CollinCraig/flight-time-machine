@@ -1,0 +1,173 @@
+"""The ``ftm`` command line, driven in process."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+import pytest
+
+from flight_time_machine import __version__, cli
+from flight_time_machine.replay import sitl
+
+
+def run(capsys, *argv: str) -> tuple[int, str, str]:
+    code = cli.main(list(argv))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_help_lists_every_command(capsys):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["--help"])
+    assert stop.value.code == 0
+    out = capsys.readouterr().out
+    for command in ("analyze", "replay", "inject", "diff", "plan", "trim", "profiles", "hil"):
+        assert command in out
+    assert "FTM_ARDUCOPTER_BIN" in out and "--arducopter-bin" in out
+
+
+def test_version_and_module_entry_point():
+    done = subprocess.run([sys.executable, "-m", "flight_time_machine.cli", "--version"], capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip() == f"flight-time-machine {__version__}"
+
+
+def test_analyze_writes_scorecard_and_report(capsys, sitl_fixture, tmp_path):
+    json_out, html_out = tmp_path / "out" / "scorecard.json", tmp_path / "out" / "report.html"
+    code, out, err = run(capsys, "analyze", str(sitl_fixture), "--battery-profile", "lipo-4s",
+                         "--json-out", str(json_out), "--html-out", str(html_out), "--strict")
+    assert code == 0 and err == ""
+    assert "overall: PASS" in out and "IMU vibration" in out and "ArduCopter V4.8.0-dev" in out
+    card = json.loads(json_out.read_text(encoding="utf-8"))
+    assert card["schema"] == "ftm.scorecard/1" and card["status"] == "PASS"
+    assert card["battery_profile"]["name"] == "lipo-4s"
+    assert set(card["subsystems"]) == {"vibration", "estimator", "battery", "tracking", "landing", "companion"}
+    for sub in card["subsystems"].values():
+        assert {"title", "status", "score", "checks", "summary"} <= set(sub)
+        for check in sub["checks"]:
+            assert {"metric", "value", "unit", "warn", "fail", "status", "score"} <= set(check)
+    document = html_out.read_text(encoding="utf-8")
+    assert document.startswith("<!doctype html>") and "<svg" in document and "https://" not in document
+
+
+def test_analyze_px4_with_companion_and_cells(capsys, px4_log, companion_file, tmp_path):
+    json_out = tmp_path / "px4.json"
+    code, out, _err = run(capsys, "analyze", str(px4_log), "--battery-profile", "liion-4s-21700",
+                          "--companion-jsonl", str(companion_file), "--capacity-mah", "4000",
+                          "--json-out", str(json_out))
+    assert code == 0 and "px4 log" in out and "Companion sync" in out and "overall: WARN" in out
+    card = json.loads(json_out.read_text(encoding="utf-8"))
+    assert card["metrics"]["companion"]["synced"] is True
+    assert card["metrics"]["battery"]["capacity_mah"] == 4000.0
+
+
+def test_strict_mode_and_thresholds(capsys, sitl_fixture, tmp_path):
+    limits = tmp_path / "strict.yaml"
+    limits.write_text("tracking:\n  yaw_rmse_deg: {warn: 0.1, fail: 0.2}\n", encoding="utf-8")
+    code, out, _err = run(capsys, "analyze", str(sitl_fixture), "--thresholds", str(limits))
+    assert code == 0 and "overall: FAIL" in out and "FAIL: Yaw tracking RMSE" in out
+    code, _out, _err = run(capsys, "analyze", str(sitl_fixture), "--thresholds", str(limits), "--strict")
+    assert code == 1
+
+
+def test_fault_window_option(capsys, sitl_fixture, tmp_path):
+    json_out = tmp_path / "fault.json"
+    code, out, _err = run(capsys, "analyze", str(sitl_fixture), "--fault-window", "55", "60",
+                          "--json-out", str(json_out))
+    assert code == 0 and "fault window: 55.0 s to 60.0 s" in out
+    recovery = json.loads(json_out.read_text(encoding="utf-8"))["metrics"]["fault_recovery"]
+    assert recovery["available"] and recovery["recovered"] and recovery["recovery_time_s"] < 1.0
+
+
+def test_errors_are_one_clean_line(capsys, tmp_path):
+    code, out, err = run(capsys, "analyze", str(tmp_path / "nope.bin"))
+    assert code == 2 and out == "" and err.strip() == "ftm: error: log file not found: nope.bin"
+    code, _out, err = run(capsys, "analyze", __file__)
+    assert code == 2 and "unsupported log type" in err
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["analyze"])
+    assert stop.value.code == 2
+
+
+def test_diff_command_exit_codes(capsys, sitl_fixture, tmp_path):
+    json_out, html_out = tmp_path / "diff.json", tmp_path / "diff.html"
+    code, out, _err = run(capsys, "diff", str(sitl_fixture), str(sitl_fixture), "--json-out", str(json_out),
+                          "--html-out", str(html_out))
+    assert code == 0 and "verdict: PASS" in out
+    card = json.loads(json_out.read_text(encoding="utf-8"))
+    assert card["schema"] == "ftm.diff/1" and card["verdict"] == "PASS"
+    assert "Regression Diff Card" in html_out.read_text(encoding="utf-8")
+    gates = tmp_path / "gates.yaml"
+    gates.write_text("landing_cep_cm: {max: 0.5}\n", encoding="utf-8")
+    code, out, _err = run(capsys, "diff", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates))
+    assert code == 1 and "verdict: FAIL" in out and "Landing CEP50" in out
+    code, _out, _err = run(capsys, "diff", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates),
+                           "--report-only")
+    assert code == 0
+
+
+def test_replay_compare_mode_with_existing_logs(capsys, sitl_fixture, tmp_path):
+    html_out = tmp_path / "compare.html"
+    code, out, _err = run(capsys, "replay", "--baseline", str(sitl_fixture), "--candidate", str(sitl_fixture),
+                          "--html-out", str(html_out))
+    assert code == 0 and "verdict: PASS" in out and html_out.is_file()
+
+
+def test_replay_argument_checks(capsys, sitl_fixture, tmp_path, monkeypatch):
+    monkeypatch.delenv(sitl.ENV_BIN, raising=False)
+    code, _out, err = run(capsys, "replay", "--mission", "hover")
+    assert code == 2 and "--out is required" in err
+    code, _out, err = run(capsys, "replay", "--out", str(tmp_path / "x.bin"))
+    assert code == 2 and "exactly one of --log" in err
+    code, _out, err = run(capsys, "replay", "--baseline", str(sitl_fixture))
+    assert code == 2 and "--baseline and --candidate go together" in err
+    code, _out, err = run(capsys, "replay", "--mission", "hover", "--out", str(tmp_path / "x.bin"))
+    assert code == 2 and "--arducopter-bin" in err and "FTM_ARDUCOPTER_BIN" in err
+    assert not (tmp_path / "x.bin").exists()
+    code, _out, err = run(capsys, "inject", "--mission", "hover", "--profile", "no-such-fault",
+                          "--out", str(tmp_path / "x.bin"))
+    assert code == 2 and "unknown fault profile" in err
+    # A candidate that does not exist has to be flown, which needs the simulator path.
+    code, out, err = run(capsys, "replay", "--baseline", str(sitl_fixture), "--candidate",
+                         str(tmp_path / "new.bin"), "--fault", "gps-dropout")
+    assert code == 2 and "replaying the baseline timeline" in out and "--arducopter-bin" in err
+
+
+def test_plan_and_trim_and_profiles(capsys, sitl_fixture, tmp_path):
+    code, out, _err = run(capsys, "plan", str(sitl_fixture))
+    plan = json.loads(out)
+    assert code == 0 and plan["takeoff_alt_m"] == 5.0 and len(plan["waypoints"]) == 2
+    code, out, _err = run(capsys, "plan", str(sitl_fixture), "--out", str(tmp_path / "plan.yaml"))
+    assert code == 0 and (tmp_path / "plan.yaml").is_file() and "2 targets" in out
+    code, out, _err = run(capsys, "trim", str(sitl_fixture), "--out", str(tmp_path / "small.bin"))
+    assert code == 0 and (tmp_path / "small.bin").stat().st_size == sitl_fixture.stat().st_size
+    code, out, _err = run(capsys, "profiles")
+    assert code == 0
+    for name in ("gps-dropout", "optical-flow-dropout", "compass-interference", "battery-sag", "link-blackout",
+                 "link-degraded", "nominal-box", "lipo-4s", "liion-4s-21700"):
+        assert name in out
+
+
+def test_hil_commands_on_the_mock_device(capsys, sitl_fixture, tmp_path):
+    code, out, _err = run(capsys, "hil", "selftest")
+    assert code == 0 and "selftest: 12 of 12 steps passed" in out and "loopback (mock device)" in out
+    result_path = tmp_path / "feed.json"
+    code, out, _err = run(capsys, "hil", "feed", str(sitl_fixture), "--max-seconds", "6", "--imu-noise-mg", "40",
+                          "--imu-clip-mg", "800", "--seed", "5", "--json-out", str(result_path))
+    assert code == 0 and "CRC errors 0, sequence gaps 0" in out
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["frames_sent"] == 300 and result["clip_count"] > 100 and len(result["stream_sha256"]) == 64
+    code, out, _err = run(capsys, "hil", "feed", str(sitl_fixture), "--max-seconds", "6", "--dry-run")
+    assert code == 0 and result["stream_sha256"] in out          # the same log always gives the same stream
+    code, out, _err = run(capsys, "hil", "monitor", "--seconds", "1")
+    assert code == 0 and "accel (0, 0, 1000) mg" in out and "pack 15500 mV" in out
+    code, _out, err = run(capsys, "hil", "selftest", "--port", "FTM_NO_SUCH_PORT")
+    assert code == 2 and "cannot open FTM_NO_SUCH_PORT" in err
+
+
+def test_output_survives_a_narrow_console_encoding(sitl_fixture):
+    done = subprocess.run([sys.executable, "-m", "flight_time_machine.cli", "analyze", str(sitl_fixture)],
+                          capture_output=True, timeout=300, env={**__import__("os").environ,
+                                                                 "PYTHONIOENCODING": "ascii"})
+    assert done.returncode == 0 and b"overall: PASS" in done.stdout

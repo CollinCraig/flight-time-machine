@@ -1,0 +1,6 @@
+# Text files are stored and checked out with LF on every platform.
+* text=auto eol=lf
+
+# Flight logs are binary: never convert line endings in them.
+*.bin binary
+*.ulg binary
