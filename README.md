@@ -1,5 +1,7 @@
 # Flight Time-Machine
 
+[![CI](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml)
+
 Take a flight log, score its health, fly it again in a simulator with a fault switched on, and
 get a pass/fail card that says whether the vehicle coped.
 

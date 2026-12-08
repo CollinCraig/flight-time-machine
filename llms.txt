@@ -1,0 +1,39 @@
+# Flight Time-Machine
+
+Score ArduPilot DataFlash and PX4 ULog flights, compare scorecards, and replay
+recorded command timelines in ArduCopter SITL. A Python serial client and an
+Arduino UNO R4 WiFi firmware core support hardware-in-the-loop (HIL) testing.
+
+## From a repository checkout
+
+Use Python 3.10 or newer in an active virtual environment.
+
+```sh
+python -m pip install -e ".[dev]"
+ftm --help
+ftm analyze tests/fixtures/sitl_hover.bin --battery-profile lipo-4s
+ftm hil selftest
+pytest -v -k "not sitl_e2e"
+```
+
+## Code and fixtures
+
+- `src/flight_time_machine/cli.py` defines the `ftm` commands.
+- `src/flight_time_machine/ingest/` reads logs. The `metrics/` modules and `scorecard.py` in the same package grade each flight.
+- `src/flight_time_machine/replay/` runs missions and fault profiles in SITL.
+- `src/flight_time_machine/hil/` contains the Python serial protocol and mock device.
+- `hil_bridge/firmware/ftm_hil_bridge/` contains the firmware. The C99 harness in `hil_bridge/firmware/host_test/` exercises its core on a host computer.
+- `tests/fixtures/sitl_hover.bin` is a tracked ArduCopter simulator log. For PX4 tests, `tests/conftest.py` uses `tests/synth.py` to generate a temporary `.ulg` fixture.
+
+## Verification
+
+GitHub Actions runs the offline pytest command above on Ubuntu with Python 3.12.
+It exercises both log formats and compares the compiled C99 firmware core with
+the Python mock. Tests that need previously generated logs in `runs/` can skip
+on a fresh checkout.
+
+For live simulator tests, set `FTM_ARDUCOPTER_BIN` to a local ArduCopter SITL
+binary and run `pytest -v tests/test_sitl_e2e.py`. Board bring-up and aircraft
+operation are outside CI coverage.
+
+License: MIT (see `LICENSE`).
