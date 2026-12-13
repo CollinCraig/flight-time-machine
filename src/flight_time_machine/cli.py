@@ -16,7 +16,7 @@ EPILOG = """examples:
   ftm replay --mission nominal-box --out runs/nominal.bin
   ftm inject --log runs/nominal.bin --profile gps-dropout --out runs/gps_dropout.bin
   ftm diff runs/nominal.bin runs/gps_dropout.bin --json-out diff.json --html-out diff.html
-  ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out diff-{index}.json
+  ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out "diff-{index}.json"
   ftm replay --baseline runs/nominal.bin --candidate runs/gps_dropout.bin --html-out diff.html
   ftm hil selftest
 
@@ -413,7 +413,7 @@ def cmd_hil_monitor(args) -> int:
 # ---- parser -----------------------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ftm", description="Flight Time-Machine: post-flight health scorecards, deterministic SITL replay "
+        prog="ftm", description="Flight Time-Machine: post-flight health scorecards, repeatable SITL replay "
                                 "with fault injection, regression diff cards, and a HIL serial bridge.",
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"flight-time-machine {__version__}")

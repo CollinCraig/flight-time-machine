@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "flight-time-machine"
 version = "0.2.0"
-description = "Post-flight health scorecard, deterministic flight-to-SITL/HIL replay and fault-injection runner, and UNO R4 HIL serial bridge for ArduPilot and PX4 logs."
+description = "Post-flight health scorecard, repeatable flight-to-SITL/HIL replay and fault-injection runner, and UNO R4 HIL serial bridge for ArduPilot and PX4 logs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
