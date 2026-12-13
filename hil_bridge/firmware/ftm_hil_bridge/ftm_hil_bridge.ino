@@ -1,7 +1,7 @@
 /*
  * Flight Time-Machine HIL bridge
  * Target: Arduino UNO R4 WiFi with the UNO R4 HIL shield and an LSM6DSOX breakout.
- * Dependencies: the built-in Wire.h and Servo.h only.
+ * Dependencies: Wire.h (arduino:renesas_uno core) and the Arduino Servo library only.
  *
  * The bridge sits between a PC running `ftm hil ...` and the bench. It speaks the framed
  * binary protocol in ftm_protocol.h over the USB serial port at 115200 baud:

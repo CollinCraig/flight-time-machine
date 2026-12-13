@@ -156,9 +156,11 @@ Work through this once per board. Stop at the first step that does not behave as
    unplugged, run basic continuity and power checks: +5 V and GND not shorted, `V_SERVO` isolated
    from +5 V, D2 reads about 10 k to +5 V released and about 330 ohm to GND pressed, A0 sweeps
    from 0 V to 5 V.
-2. **Install core and build without uploading.** The sketch uses only the bundled `Wire.h` and
-   `Servo.h` headers (no external Adafruit library is required):
+2. **Install prerequisites and build without uploading.** `Wire.h` comes from the
+   `arduino:renesas_uno` core, and `Servo.h` comes from the Arduino `Servo` library (no Adafruit
+   IMU library is required):
    `arduino-cli core install arduino:renesas_uno`
+   `arduino-cli lib install Servo`
    `arduino-cli compile --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
 3. **Upload** with the servo unplugged and nothing connected to J6:
    `arduino-cli upload -p <PORT> --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
