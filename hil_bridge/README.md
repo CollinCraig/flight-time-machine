@@ -1,10 +1,11 @@
 # FTM HIL bridge
 
-Firmware and host tooling that turn an Arduino UNO R4 WiFi with the UNO R4 HIL shield and an
-LSM6DSOX breakout into a hardware-in-the-loop bridge for [Flight Time-Machine](../README.md). The
+Firmware and host tooling that turn an Arduino UNO R4 WiFi with an LSM6DSOX breakout and a few
+bench controls into a serial fault-injection target for [Flight Time-Machine](../README.md). The
 PC streams a recorded flight to the board and commands faults; the board mixes them into its own
 sensor readings and reports what it did over a framed binary serial protocol with a CRC on every
-frame.
+frame. Today the board talks only to the PC over USB serial (no autopilot is connected to its
+sensor pins).
 
 | Part | Where |
 | --- | --- |
@@ -16,8 +17,8 @@ frame.
 
 Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,444 bytes, 24 percent of
 flash, 10,148 bytes of RAM with core 1.6.0). The PC tests compare the device logic's output byte
-for byte with the Python model (see [Tests](#tests)). It has **not** yet been run on a physical
-board in this repository. Complete the bring-up checks below before trusting it on a bench.
+for byte with the Python model (see [Tests](#tests)). The firmware has not yet run on a physical
+board. Complete the bring-up checks below before trusting it on a bench.
 
 ## What the bridge does
 
@@ -31,9 +32,11 @@ board in this repository. Complete the bring-up checks below before trusting it 
   for a set time or until cleared. The board announces the start and the end with `FAULT_EVENT`.
   Set `PIN_GPS_FAULT_OUT` in the sketch to drive a spare pin high during the fault, for example
   to gate a GPS module through a load switch. It is off by default: the shield has no such circuit.
-- **Battery sag simulation.** `BATT_SIM` models a pack as `V = rest - I * R - extra sag`. The
-  resting voltage comes from the host, the replayed flight, or the A0 potentiometer (12.80 V to
-  16.80 V, a 4S pack). The load current comes from the command or the replayed flight.
+- **Battery sag simulation.** `BATT_SIM` models a pack as `V = rest - I * R - extra sag`. Resting
+  voltage precedence is: host `rest_mv` when `BATT_SIM` is active with flags bit 0 set; else
+  active nonzero `REPLAY_SAMPLE` `batt_mv`; else the A0 potentiometer (12.80 V to 16.80 V, a 4S
+  span). Load current uses `load_ca` when nonzero, else the replayed current. `cells` (1 to 12) is
+  validated and stored without rescaling the voltage or potentiometer range.
 - **Heartbeat, status and acknowledgments.** Fault and clear commands (`IMU_INJECT`, `GPS_FAULT`,
   `BATT_SIM`, `CLEAR_FAULTS`) and rejected frames are answered with `ACK` (`OK`, `BAD_LENGTH`,
   `UNSUPPORTED`, `DENIED` or `BAD_VALUE`). `REQUEST_STATUS` is answered with `STATUS`;
@@ -42,7 +45,8 @@ board in this repository. Complete the bring-up checks below before trusting it 
 
 ## Wiring
 
-The bridge uses the UNO R4 HIL shield (Rev 1.1) pin map. Nothing else is needed.
+The pin map matches a separate custom UNO R4 HIL shield (Rev 1.1; schematics and BOM are not in
+this repository). You can wire the same pins on a breadboard from the table below.
 
 | Signal | UNO pin | Shield part | Notes |
 | --- | --- | --- | --- |
@@ -97,7 +101,7 @@ millivolts, current in centiamps, resistance in milliohms, glitch offsets in dec
 | `0x01` | HEARTBEAT | 2 | `u8 host_state` (0 idle, 1 replay running), `u8 reserved`. No reply. |
 | `0x10` | IMU_INJECT | 20 | `i16[3] bias_accel_mg`, `i16[3] bias_gyro`, `u16 noise_accel_mg`, `u16 noise_gyro`, `u16 clip_accel_mg` (0 = off), `u16 seed` |
 | `0x11` | GPS_FAULT | 8 | `u8 mode` (0 ok, 1 dropout, 2 glitch), `u8 reserved`, `i16 glitch_north_dm`, `i16 glitch_east_dm`, `u16 duration_ms` (0 = until cleared) |
-| `0x12` | BATT_SIM | 10 | `u8 flags` (bit 0: use `rest_mv` in place of the potentiometer), `u8 cells` (1 to 12), `u16 rest_mv`, `u16 resistance_mohm`, `u16 load_ca` (0 = use the replayed current), `u16 extra_sag_mv` |
+| `0x12` | BATT_SIM | 10 | `u8 flags` (bit 0: use `rest_mv` instead of replay voltage or potentiometer), `u8 cells` (1 to 12, validated and stored without scaling), `u16 rest_mv`, `u16 resistance_mohm`, `u16 load_ca` (0 = use the replayed current), `u16 extra_sag_mv` |
 | `0x13` | REPLAY_SAMPLE | 18 | `i16[3] accel_mg`, `i16[3] gyro`, `u16 batt_mv`, `u16 batt_ca`, `u8 gps_fix`, `u8 flags` (bit 0 armed, bit 1 inside the fault window). No reply. |
 | `0x1F` | CLEAR_FAULTS | 0 | Drops every injection and releases the SIM STOP latch. Refused while the button is held. |
 | `0x20` | REQUEST_STATUS | 0 | Answered with STATUS. |
@@ -123,10 +127,10 @@ active, bit 4 GPS fault active, bit 5 battery simulation active, bit 6 IMU injec
 | --- | --- |
 | IMU_STATE period | 20 ms (50 Hz) |
 | STATUS period | 500 ms |
-| Minimum gap between device frames | 6 ms (the UNO R4 WiFi USB bridge drops bytes when frames are sent back to back) |
+| Minimum gap between device frames | 6 ms (conservative pacing for the UNO R4 WiFi USB bridge; confirm during bring-up) |
 | Host watchdog | 1500 ms without a valid frame |
 | Replay source timeout | 500 ms without a REPLAY_SAMPLE |
-| Transmit queue | 16 frames; when full, new IMU_STATE telemetry is dropped first, while ACKs, STATUS and FAULT_EVENT frames evict the oldest queued frame |
+| Transmit queue | 16 frames; when full, incoming IMU_STATE frames are dropped, while ACK, STATUS and FAULT_EVENT frames evict the oldest queued frame (including an older ACK if more than 16 arrive before draining) |
 
 ## Safety behavior
 
@@ -148,11 +152,13 @@ The bridge injects faults on purpose, so the ways out are simple and local to th
 
 Work through this once per board. Stop at the first step that does not behave as written.
 
-1. **Shield first, no firmware.** Complete the shield's own continuity and power checks (JP1
-   shunt removed, servo and IMU unplugged): +5 V and GND not shorted, `V_SERVO` isolated from
-   +5 V, D2 reads about 10 k to +5 V released and about 330 ohm to GND pressed, A0 sweeps from
-   0 V to 5 V.
-2. **Build without uploading.**
+1. **Shield or breadboard first, no firmware.** With JP1 shunt removed and the servo and IMU
+   unplugged, run basic continuity and power checks: +5 V and GND not shorted, `V_SERVO` isolated
+   from +5 V, D2 reads about 10 k to +5 V released and about 330 ohm to GND pressed, A0 sweeps
+   from 0 V to 5 V.
+2. **Install core and build without uploading.** The sketch uses only the bundled `Wire.h` and
+   `Servo.h` headers (no external Adafruit library is required):
+   `arduino-cli core install arduino:renesas_uno`
    `arduino-cli compile --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
 3. **Upload** with the servo unplugged and nothing connected to J6:
    `arduino-cli upload -p <PORT> --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
@@ -160,10 +166,11 @@ Work through this once per board. Stop at the first step that does not behave as
 4. **Open the port at 115200 baud only.** Opening a UNO R4 port at 1200 baud is the bootloader
    touch: the sketch stops and the board waits for an upload. `ftm hil` always opens at 115200.
    Do not point a serial monitor that probes baud rates at this port.
-5. **Watch the telemetry:** `ftm hil monitor --port <PORT>`. Expect about 1000 mg on the axis
-   that points up, a pack voltage that follows the potentiometer between 12800 mV and 16800 mV,
-   `imu` in the flag list, and zero CRC errors. With the IMU unplugged the `imu` flag goes away
-   and the readings are zero; that is a clean failure, not a hang.
+5. **Connect the IMU and watch the telemetry.** Unplug USB-C, fit the LSM6DSOX breakout on J5 (or
+   connect SDA/SCL/5V/GND), reconnect USB-C, and run `ftm hil monitor --port <PORT>`. Expect about
+   1000 mg on the axis that points up, a pack voltage that follows the potentiometer between
+   12800 mV and 16800 mV, `imu` in the flag list, and zero CRC errors. With the IMU unplugged the
+   `imu` flag goes away and the readings are zero; that is a clean failure, not a hang.
 6. **Run the self-test:** `ftm hil selftest --port <PORT>`. It runs the 10 hardware-safe steps:
    status, telemetry rate, bias, noise and clip injection, a timed GPS fault, the battery model,
    the three refusal codes, the host watchdog and the final clear. (The loopback-only CRC-flip

@@ -4,7 +4,8 @@ Score ArduPilot DataFlash (`.bin`) and PX4 ULog (`.ulg`) flights, compare
 single or batch candidates against regression gates (`ftm diff`,
 `ftm diff-batch`), and replay recorded command timelines with fault injection
 in ArduCopter SITL. A Python serial client and an Arduino UNO R4 WiFi C99
-firmware core support hardware-in-the-loop (HIL) testing.
+firmware core provide a PC-to-board serial fault-injection target (no
+autopilot is connected, and the firmware has not yet run on a board).
 
 ## From a repository checkout
 
@@ -40,7 +41,8 @@ the compiled C99 firmware core and the Python mock. Tests that need previously
 generated logs in `runs/` skip on a fresh checkout.
 
 For live simulator tests, set `FTM_ARDUCOPTER_BIN` to a local ArduCopter SITL
-binary and run `pytest -v tests/test_sitl_e2e.py`. Board bring-up and aircraft
-operation are outside CI coverage.
+binary and run `pytest -v tests/test_sitl_e2e.py`. The HIL firmware has not yet
+run on a physical board, and nothing in this repository has been verified on a
+real aircraft.
 
 License: MIT (see `LICENSE`).

@@ -3,7 +3,8 @@
 [![CI](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml)
 
 Take a flight log, score its health, fly it again in a simulator with a fault switched on, and
-get a pass/fail card that says whether the vehicle coped.
+get a pass/fail card that says whether the vehicle coped. Use it when checking parameter changes,
+firmware updates or fault recovery in ArduCopter SITL before heading to the field.
 
 `ftm` is one command-line tool with three jobs:
 
@@ -17,11 +18,13 @@ get a pass/fail card that says whether the vehicle coped.
    sag, or a degraded MAVLink link. `ftm diff` compares two flights against regression gates, and
    `ftm diff-batch` compares several candidates against one baseline in a single process.
 3. **HIL bridge.** The Arduino UNO R4 WiFi firmware and Python package use a CRC-protected serial
-   protocol to replay logged samples and inject IMU, GPS and battery faults. The C99 firmware core
-   is checked against a Python mock device on a PC. Board bring-up is pending, and the project has
-   not been verified on a real aircraft. See [hil_bridge/README.md](hil_bridge/README.md).
+   protocol to replay logged samples and inject IMU, GPS and battery faults. Today the board talks
+   only to the PC over USB serial (no autopilot is connected), the C99 firmware core is tested on
+   a PC against a Python mock, and the firmware has not yet run on a physical board. Nothing in
+   this repository has been verified on a real aircraft. See
+   [hil_bridge/README.md](hil_bridge/README.md).
 
-Everything runs offline. The HTML reports are single files with inline SVG charts and no
+Nothing calls out to the network. The HTML reports are single files with inline SVG charts and no
 external resources.
 
 ## Install
@@ -39,7 +42,8 @@ Activate `.venv` (or prefix commands with `uv run`). Without `uv`, run `python -
 activate it, then `python -m pip install -e ".[dev]"`.
 
 Only `ftm replay` and `ftm inject` need an ArduCopter SITL binary (see
-[Simulator setup](#simulator-setup)). Every other command runs offline with just the Python install.
+[Simulator setup](#simulator-setup)). Every other command needs only the Python install (no
+simulator and no network).
 
 ## Quick start
 
@@ -64,9 +68,12 @@ report:    report.html
 ```
 
 The simulated pack in that flight has 24 mOhm of internal resistance; the analysis finds 23.9 mOhm
-from the voltage and current records alone.
+from the voltage and current records alone. (This tracked fixture logs IMU at 25 Hz to keep file
+size small, so its vibration spectrum stops at the 12.5 Hz Nyquist limit; higher-frequency motor
+and propeller vibration requires fast IMU logging such as `IMU_FAST`.)
 
-With an ArduCopter SITL binary available, the full simulation and diff loop is four commands:
+With an ArduCopter SITL binary available, the full simulation and diff loop is four commands
+(`ftm` creates output directories such as `runs/` automatically):
 
 ```sh
 ftm replay --mission nominal-box --out runs/nominal.bin
@@ -105,7 +112,7 @@ verdict: FAIL  (2 of 6 gates failed: ...)
 | `ftm replay --log LOG --out NEW.bin` | Fly the recorded timeline again in SITL. `--mission NAME_OR_FILE` flies a mission instead; `--fault` adds a fault. |
 | `ftm inject --log LOG --profile NAME_OR_FILE --out NEW.bin` | Replay with a fault profile (or `--mission`). With `--log` and `--json-out`/`--html-out`, also writes the diff card. |
 | `ftm diff BASELINE CANDIDATE` | Regression diff card. Each side is a log (`.bin`, `.ulg`) or a scorecard JSON. |
-| `ftm diff-batch BASELINE CANDIDATE ...` | Compare several candidates in order with one checked baseline per process. |
+| `ftm diff-batch BASELINE CANDIDATE ...` | Compare several candidates in order against one baseline. |
 | `ftm replay --baseline A --candidate B` | Compare mode: the same diff card. A missing candidate log is flown first (`--refly` re-flies an existing one). |
 | `ftm plan LOG` | Print the replay timeline extracted from a log (`--out FILE` writes YAML or JSON). |
 | `ftm trim LOG --out SMALL.bin` | Shrink an ArduPilot `.bin` log to the records the analysis reads. |
@@ -241,8 +248,9 @@ after 60 s). See [examples/missions/hover_small_log.yaml](examples/missions/hove
 for a mission file.
 
 All mission and fault timing runs on the autopilot's boot clock, read from the MAVLink stream, not
-on the PC clock. A replay at `--speedup 5` therefore issues each command at the same simulated
-instant as a replay at `--speedup 1`.
+on the PC clock. A replay at `--speedup 5` therefore schedules each command against the same
+simulated timestamps as a replay at `--speedup 1` (subject to telemetry cadence and host
+scheduling).
 
 ## Fault injection
 
@@ -305,9 +313,21 @@ or gate files and logs with no usable measurements. `--json-out` writes the card
 metric table and overlaid charts of both flights. `--report-only` keeps exit status at `0` for
 pipelines that should not stop on a gate failure.
 
+To check a parameter file or firmware change under the same fault, fly that fault against both
+configurations and diff the two faulted logs:
+
+```sh
+ftm inject --log runs/nominal.bin --profile battery-sag --sitl-defaults base.parm --out runs/base_sag.bin
+ftm inject --log runs/nominal.bin --profile battery-sag --sitl-defaults tuned.parm --out runs/tuned_sag.bin
+ftm diff runs/base_sag.bin runs/tuned_sag.bin --html-out runs/sag_regression.html
+```
+
 ### Comparing several candidates
 
-Compare one baseline against several existing candidate logs or scorecards in a single command:
+Use `ftm diff-batch` to compare one baseline against a sweep of existing candidate logs or
+scorecards in one command with one exit status, without re-parsing the baseline for each
+candidate. For example, after producing `runs/sag.bin` with
+`ftm inject --log runs/nominal.bin --profile battery-sag --out runs/sag.bin`:
 
 ```sh
 ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin \
@@ -320,23 +340,25 @@ writes `diff-1.json` and `diff-1.html` for the first candidate, then `diff-2.jso
 collisions with each other or with any input, adjacent `.run.json`, `--thresholds` or `--gates`
 file, and for directory or parent-file conflicts. Repeated candidates get separate results.
 
-`ftm diff-batch` takes the same analysis and gate options as `ftm diff`, and each side can be a
-log or a scorecard. It prints the diff cards in order and exits `1` if any gate fails, or `0` with
-`--report-only`. Preflight output-template errors, an invalid baseline or an invalid first
+`ftm diff-batch` takes the same analysis and gate options as `ftm diff` (`--companion-jsonl` is
+`ftm analyze` only). It prints the diff cards in order and exits `1` if any gate fails, or `0`
+with `--report-only`. Preflight output-template errors, an invalid baseline or an invalid first
 candidate stop with exit `2` before writing any reports. A later candidate error or write-time
 I/O failure (such as a permission error) stops with exit `2` and leaves earlier reports in place.
 
 Within one `ftm diff-batch` process, the baseline stays in memory and each candidate is read
-afresh. Before reusing the baseline, `ftm` rechecks the baseline file bytes, adjacent `.run.json`
-(or its absence), analysis options, `--thresholds` and `--gates`. A change between comparisons
-reloads the baseline; a change during a comparison fails with exit `2`. Keep inputs stable during
-a run. Nothing is cached across separate commands.
+afresh. Before reusing the baseline, `ftm` compares pre-read and post-read snapshots of the
+baseline file bytes, adjacent `.run.json` (or its absence), `--thresholds` and `--gates`. A
+difference detected between comparisons reloads the baseline; a difference detected between the
+pre-read and post-read snapshots fails with exit `2`. Keep inputs stable during a run. Nothing is
+cached across separate commands.
 
 ## HIL bridge
 
 `hil_bridge/` holds the Arduino sketch for the UNO R4 WiFi; `flight_time_machine.hil` is the host
-side. The protocol is framed, versioned and checked with CRC-16/CCITT-FALSE. The device logic is
-plain C99 shared by the sketch and a PC test harness, and the test suite compares the harness
+side. Today the bridge operates as a PC-to-board serial fault-injection target (no autopilot is
+connected), using a framed, versioned protocol checked with CRC-16/CCITT-FALSE. The device logic
+is plain C99 shared by the sketch and a PC test harness, and the test suite compares the harness
 output byte for byte against the Python model for the same inputs. Try it without hardware:
 
 ```
@@ -349,6 +371,7 @@ bridge: loopback (mock device)
 sent 500 frames; device accepted 524, CRC errors 0, sequence gaps 0; host saw 510 IMU_STATE frames, 443 clipped samples, 0 fault events
 ```
 
+(`device accepted 524` includes the 500 replay samples plus heartbeats and control frames.)
 Wiring, packet format and bench bring-up safety checks are in
 [hil_bridge/README.md](hil_bridge/README.md).
 
@@ -363,18 +386,27 @@ Wiring, packet format and bench bring-up safety checks are in
   one pair (the `nominal-box` mission, then a no-fault replay of its own log, ArduCopter
   V4.8.0-dev, speedup 5): the two log files are not identical, air time 88.88 s on both, roll RMSE
   0.399 and 0.397 deg, yaw RMSE 1.755 and 1.746 deg, pack resistance 25.20 and 25.19 mOhm, charge
-  555.4 and 554.9 mAh, landing CEP50 2.4 cm on both, all gates PASS. Treat differences of that
-  size as noise and keep gate limits well above them.
+  555.4 and 554.9 mAh, landing CEP50 2.4 cm on both, all gates PASS. One pair only shows the order
+  of magnitude, not a full noise floor; run a few no-fault control replays on your setup before
+  tightening gate limits.
 
 ## Limits
 
-- Replay drives ArduCopter SITL. PX4 logs are analyzed and compared, not re-flown.
-- Replay reproduces the commands, not the original disturbances. Wind, real vibration and
-  hardware faults from a real flight are not in the simulation unless a fault profile adds them.
+- All sample outputs and tracked fixtures in this repository come from ArduCopter SITL or
+  synthetic logs; `ftm` has not been verified on a real aircraft flight log.
+- Replay drives ArduCopter SITL only (not PX4 SITL). A PX4 log can be analyzed, compared, or have
+  its flown trajectory replayed in ArduCopter SITL, not on PX4.
+- Replay reproduces the commands on the SITL vehicle defaults (carrying over `SIM_*` airframe,
+  battery and wind parameters when present in a SITL log, not a real airframe's PID tune). Wind,
+  real vibration and hardware faults from a real flight are not in the simulation unless a fault
+  profile adds them.
 - The timeline is taken from logged GUIDED targets. Without them it is the flown trajectory
   resampled every 2 seconds, which follows the path, not the pilot's stick inputs.
-- The HIL firmware compiles for the UNO R4 WiFi and its logic is tested on a PC against the
-  Python model, but this repository has no automated test on a physical board.
+- Default scorecard thresholds and regression gates are heuristic starting points for a small
+  multirotor; override them with `--thresholds` and `--gates` for your airframe.
+- Today the HIL bridge talks only to the PC over USB serial (no autopilot is connected), its C99
+  logic is tested on a PC against the Python mock, and the firmware has not yet run on a physical
+  board.
 - The PX4 test log is synthetic, written by `flight_time_machine.ingest.ulog_writer` with known
   ground truth, so the PX4 path is checked against exact values and against `pyulog`, not against
   a real PX4 flight.
@@ -398,7 +430,7 @@ simulator runs.
 | HIL firmware parity (C99 core against the Python mock) | a C compiler (`cc`, `gcc`, `clang`, or `gcc` in WSL); skipped without one |
 | Live simulator runs (`-m sitl`) | `FTM_ARDUCOPTER_BIN`; skipped without it |
 | Checks on `runs/nominal.bin` and `runs/gps_dropout.bin` | those two files; skipped until you produce them |
-| Hygiene: no U+2014 character, no personal paths, addresses or secrets in any tracked file | nothing |
+| Repository hygiene (no personal paths, addresses or secrets in tracked files) | nothing |
 
 ## Layout
 
