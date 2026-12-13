@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 from pymavlink import DFReader, mavutil
@@ -51,9 +52,15 @@ def load(path: str | Path) -> FlightLog:
     """Read a DataFlash log into a FlightLog. Unknown and missing message types are skipped."""
     path = Path(path)
     # Release the memory map before the next comparison, even on a parse error.
+    with _reader(path) as reader:
+        return _read_flight(path, reader)
+
+
+@contextmanager
+def _reader(path: Path):
     reader = _open(path)
     try:
-        return _read_flight(path, reader)
+        yield reader
     finally:
         close = getattr(reader, "close", None)
         if close is not None:
@@ -222,19 +229,19 @@ def trim(path: str | Path, out: str | Path, keep: list[str] | None = None) -> di
     """
     path, out = Path(path), Path(out)
     wanted = set(keep or WANTED) | set(FORMAT_RECORDS)
-    reader = _open(path)
     kept = bytearray()
     dropped: dict[str, int] = defaultdict(int)
-    while True:
-        msg = reader.recv_match()
-        if msg is None:
-            break
-        kind = msg.get_type()
-        raw = msg.get_msgbuf()
-        if kind in wanted:
-            kept += raw
-        else:
-            dropped[kind] += len(raw)
+    with _reader(path) as reader:
+        while True:
+            msg = reader.recv_match()
+            if msg is None:
+                break
+            kind = msg.get_type()
+            raw = msg.get_msgbuf()
+            if kind in wanted:
+                kept += raw
+            else:
+                dropped[kind] += len(raw)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(kept))
     return {"bytes_in": path.stat().st_size, "bytes_out": len(kept),

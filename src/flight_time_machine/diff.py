@@ -96,9 +96,10 @@ def load_gates(path: str | Path | None, overrides: dict | None = None) -> dict:
         for name, limits in data.items():
             if name not in GATE_INFO:
                 raise DiffError(f"unknown gate {name!r}: choose from {', '.join(GATE_INFO)}")
-            if not isinstance(limits, dict):
+            if (not isinstance(limits, dict) or not limits or limits.keys() - {"max", "max_increase"}
+                    or any(isinstance(v, bool) for v in limits.values())):
                 raise DiffError(f"{path.name}: invalid {name}")
-            gates[name].update({k: _finite_float(v) for k, v in limits.items() if k in ("max", "max_increase")})
+            gates[name].update({k: _finite_float(v) for k, v in limits.items()})
     for name, limits in (overrides or {}).items():
         gates[name].update(limits)
     return gates

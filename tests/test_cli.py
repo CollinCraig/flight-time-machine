@@ -280,10 +280,10 @@ def test_malformed_json_names_the_file(capsys, tmp_path, sitl_analysis):
 
 def test_invalid_gate_limits(capsys, tmp_path, sitl_fixture):
     gates = tmp_path / "limits.yaml"
-    for limits in ("{max: .nan}", "{max_increase: .inf}", "null"):
+    for limits in ("{max: .nan}", "{max_increase: .inf}", "null", "{max: true}", "{mx: 5}", "{}"):
         gates.write_text(f"landing_cep_cm: {limits}", encoding="utf-8")
         code, out, err = run(capsys, "diff-batch", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates))
-        assert code == 2 and not out and "AttributeError" not in err
+        assert code == 2 and not out and ("invalid" in err or "non-finite" in err)
 
 
 def test_zero_graded_gates_is_not_a_pass(capsys, tmp_path, sitl_analysis):

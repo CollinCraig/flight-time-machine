@@ -19,6 +19,20 @@ def log(sitl_fixture):
     return load_log(sitl_fixture)
 
 
+@pytest.mark.parametrize("trim", [False, True])
+def test_reader_closes_on_parse_error(monkeypatch, sitl_fixture, tmp_path, trim):
+    from unittest.mock import Mock
+    reader = Mock()
+    reader.recv_match.side_effect = ValueError("invalid record")
+    monkeypatch.setattr(ardupilot, "_open", lambda path: reader)
+    with pytest.raises(ValueError, match="invalid record"):
+        if trim:
+            ardupilot.trim(sitl_fixture, tmp_path / "out.bin")
+        else:
+            ardupilot.load(sitl_fixture)
+    reader.close.assert_called_once_with()
+
+
 def test_log_identity(log):
     assert log.autopilot == "ardupilot"
     assert log.firmware.startswith("ArduCopter V4.")
