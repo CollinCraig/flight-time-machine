@@ -104,9 +104,8 @@ candidate: gps_dropout.bin  (FAIL, score 0.0)
 verdict: FAIL  (2 of 6 gates failed: EKF failsafe or divergence events (candidate 2 count is above the limit 0 count); Airborne time without an absolute position (candidate 5.2 s is above the limit 0.5 s))
 ```
 
-In this GPS dropout, EKF3 stops receiving GPS innovations and drops absolute horizontal position,
-so the failsafe and position-lost gates catch it while barometric altitude overshoot and peak
-innovation ratio stay unchanged.
+In this run, the failsafe and position-lost gates catch the GPS dropout; peak innovation ratio
+and altitude overshoot match the baseline to three decimal places.
 
 ## Commands
 
@@ -217,7 +216,7 @@ Or set it in the environment:
 | --- | --- |
 | `FTM_ARDUCOPTER_BIN` | Path of the SITL binary. `--arducopter-bin` wins when both are given. |
 | `FTM_WSL_DISTRO` | Windows only: the WSL distribution that holds the binary (`--wsl-distro`). |
-| `FTM_SITL_DEFAULTS` | Optional vehicle defaults file (`--sitl-defaults`). Default: `copter.parm` in the ArduPilot tree next to the binary, else built-in values. |
+| `FTM_SITL_DEFAULTS` | Optional vehicle defaults file (`--sitl-defaults`). Default: `Tools/autotest/default_params/copter.parm` in the ArduPilot source tree, else built-in values. |
 
 On Linux the binary runs as a normal child process. On Windows the default backend is WSL
 (`--sitl-backend auto`, or force `wsl`/`native`): the binary path is the path inside the

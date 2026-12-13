@@ -6,8 +6,8 @@ physical board, and today the board talks only to the PC over USB serial with no
 connected. When running on a board or mock, the PC streams recorded flight samples and commands
 faults over a CRC-protected binary serial protocol; incoming replay samples replace the local
 LSM6DSOX readings (falling back to the local sensor after 500 ms without samples), any active IMU
-fault injection is applied on top, and the resulting state is reported back to the PC. Forwarding
-injected state into a flight controller or sensor bus is planned work, not yet implemented.
+fault injection is applied on top, and the resulting state is reported back to the PC. No flight
+controller interface is implemented in this repository.
 
 | Part | Where |
 | --- | --- |
@@ -52,7 +52,7 @@ are not in this repository). You can wire the same pins on a breadboard from the
 
 | Signal | UNO pin | Shield part | Notes |
 | --- | --- | --- | --- |
-| SIM STOP button | pin D2 | SW1, J6 (J_STOP), R4 (10 k pull-up), R5 (330 ohm series), C2 (100 nF) | Button or external dry contact to GND; `INPUT_PULLUP`, active low, on an interrupt. A direct breadboard button to GND without R5 reads ~0 ohm pressed. |
+| SIM STOP button | pin D2 | SW1, J6 (J_STOP), R4, R5, C2 | Button or external dry contact to GND; `INPUT_PULLUP`, active low, on an interrupt. A direct breadboard button to GND reads ~0 ohm pressed. |
 | Battery potentiometer | A0 | RV1, C3 | 10 k, clockwise raises the voltage. 0 V to 5 V maps to 12.80 V to 16.80 V. |
 | Red LED | pin D8 | LED D1 through R1 (680R) | Solid: SIM STOP latched. Blinking: host watchdog expired. |
 | Green LED | pin D9 | LED D2 through R2 (680R) | Solid: host link alive. Blinking: replay stream active. |
@@ -66,11 +66,9 @@ Shield-only power and jumper notes (Rev 1.1 custom shield):
 
 - Fit the LSM6DSOX breakout chip side up with pin 1 (VIN) at the left of J5. Its STEMMA QT
   ports carry 5 V in this position: do not plug a 3.3 V-only board into them.
-- `JP1` selects `V_SERVO` power on the shield: pins `1-2` connect `V_SERVO` to UNO +5 V, while
-  pins `2-3` connect `V_SERVO` to the external 5 V input on `J9`. For a loaded servo put the shunt
-  on `2-3` and feed 5 V into `J9`. Leave the shunt off if no servo is fitted. Never move the shunt
-  onto `1-2` while USB is live (it ties the servo rail to USB +5 V and risks overcurrent or
-  back-feeding the host port).
+- Servo power comes from `V_SERVO` through `JP1` on the external Rev 1.1 shield (no schematic is
+  in this repository): for a loaded servo put the shunt on `2-3` and feed 5 V into `J9`, leave the
+  shunt off if no servo is fitted, and never move the shunt onto `1-2` while USB is live.
 - Power the UNO from USB-C only.
 
 ## Packet format
@@ -160,10 +158,10 @@ checklist has not yet been executed on hardware. Work through it once per board 
 first step that does not behave as written.
 
 1. **Shield or breadboard first, no firmware.** With the servo and IMU unplugged (and `JP1` shunt
-   removed on the shield), run basic continuity and power checks: +5 V and GND not shorted,
-   `V_SERVO` isolated from +5 V (shield only), pin D2 reads about 10 k to +5 V released and about
-   330 ohm to GND pressed on the shield (or ~0 ohm on a direct breadboard button without R5), and
-   A0 sweeps from 0 V to 5 V.
+   removed on the external Rev 1.1 shield), verify +5 V and GND are not shorted, pin D2 is pulled
+   high when released and low when pressed, and A0 sweeps from 0 V to 5 V. On the external shield
+   (schematic not in this repo), also check `V_SERVO` isolation from +5 V and the shield's pressed
+   resistance on pin D2 (~330 ohm; a direct breadboard switch reads ~0 ohm).
 2. **Install prerequisites and build without uploading.** `Wire.h` comes from the
    `arduino:renesas_uno` core, and `Servo.h` comes from the Arduino `Servo` library (no Adafruit
    IMU library is required):
