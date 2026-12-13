@@ -67,8 +67,12 @@ With a simulator available, the whole loop is four commands:
 ftm replay --mission nominal-box --out runs/nominal.bin
 ftm inject --log runs/nominal.bin --profile gps-dropout --out runs/gps_dropout.bin
 ftm analyze runs/gps_dropout.bin --json-out runs/gps_dropout_scorecard.json --html-out runs/gps_dropout_report.html
-ftm diff runs/nominal.bin runs/gps_dropout.bin --json-out runs/regression_diff.json --html-out runs/regression_diff.html
+ftm diff runs/nominal.bin runs/gps_dropout_scorecard.json --json-out runs/regression_diff.json --html-out runs/regression_diff.html
 ```
+
+Use the candidate scorecard only after a successful analysis with unchanged inputs
+and settings. If the log, adjacent run record, thresholds or analysis options
+change, supply the log again. A JSON scorecard is already graded.
 
 The last command prints the diff card and exits with status 1 when a gate fails:
 
@@ -96,6 +100,7 @@ verdict: FAIL  (2 of 6 gates failed: ...)
 | `ftm replay --log LOG --out NEW.bin` | Fly the recorded timeline again in SITL. `--mission NAME_OR_FILE` flies a mission instead. `--fault` adds a fault. |
 | `ftm inject --log LOG --profile NAME_OR_FILE --out NEW.bin` | Replay with a fault profile. |
 | `ftm diff BASELINE CANDIDATE` | Regression diff card. Each side is a log or a scorecard JSON. |
+| `ftm diff-batch BASELINE CANDIDATE ...` | Compare several candidates in order with one baseline analysis. |
 | `ftm replay --baseline A --candidate B` | Compare mode: the same diff card. A candidate log that does not exist yet is flown first. |
 | `ftm plan LOG` | Print the replay timeline extracted from a log. |
 | `ftm trim LOG --out SMALL.bin` | Shrink an ArduPilot log to the records the analysis reads. |
@@ -288,6 +293,27 @@ with no data on the candidate side is NA, not a pass. `--json-out` writes the ca
 `ftm.diff/1`); `--html-out` writes one offline page with the verdict, the gate table, a
 side-by-side metric table and overlaid charts of both flights. `--report-only` keeps the exit
 status at 0 for use in a pipeline that should not stop.
+
+### Comparing several candidates
+
+For a set of existing logs, run one command from the repository root.
+
+```
+ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out "runs/diff-{index}.json" --html-out "runs/diff-{index}.html"
+```
+
+This writes `diff-1.json` and `diff-1.html` for the first candidate, then
+`diff-2.json` and `diff-2.html` for the second. Include `{index}` in each
+requested output path. Repeated candidates get separate results. The command
+prints the usual cards in order and exits 1 if any gate fails, or 0 with
+`--report-only`. An error stops the batch with exit 2. Earlier reports remain.
+
+Use the same analysis and gate options as for `ftm diff`. Each side can be a
+log or a scorecard. The process keeps one baseline in memory and reads each
+candidate afresh. It checks baseline contents, the log's adjacent `.run.json`,
+options, thresholds and gates before reuse. A change between comparisons
+starts a fresh analysis. Keep files stable during each comparison. Nothing
+is cached across commands.
 
 ## HIL bridge
 

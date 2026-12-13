@@ -12,10 +12,77 @@ import pytest
 from flight_time_machine import diff
 from flight_time_machine.report import diffcard, flight, svg
 from flight_time_machine.report.page import page
-from flight_time_machine.scorecard import write_json
+from flight_time_machine.scorecard import AnalyzeOptions, write_json
 
 VOID = {"meta", "br", "hr", "img", "input", "link", "line", "circle", "polyline", "rect", "path", "ellipse",
         "polygon", "use", "stop"}
+
+
+def test_batch_reloads_changed_inputs(tmp_path, sitl_fixture, sitl_analysis, monkeypatch):
+    base = tmp_path / "base.bin"
+    base.write_bytes(sitl_fixture.read_bytes())
+    candidate = write_json(sitl_analysis.scorecard, tmp_path / "candidate.json")
+    thresholds = tmp_path / "limits.json"
+    gates = tmp_path / "gates.json"
+    thresholds.write_bytes(b"{}")
+    gates.write_bytes(b"{}")
+    options = AnalyzeOptions(thresholds_path=str(thresholds))
+    calls = []
+    original = diff.load_side
+
+    def counted(path, options):
+        calls.append(path)
+        return original(path, options)
+
+    monkeypatch.setattr(diff, "load_side", counted)
+    cards = diff.compare_many(base, [candidate] * 8, options, gates)
+
+    def check_fresh():
+        calls.clear()
+        card = next(cards)
+        assert calls == [base, candidate]
+        assert card == diff.compare(original(base, options), original(candidate, options), diff.load_gates(gates))
+        return card
+
+    check_fresh()
+    sidecar = base.with_suffix(".run.json")
+    sidecar.write_bytes(b'{"fault_window":{"start":52,"end":56}}')
+    assert check_fresh()["baseline"]["fault_window"] == [52, 56]
+    sidecar.write_bytes(b'{"fault_window":{"start":54,"end":58}}')
+    assert check_fresh()["baseline"]["fault_window"] == [54, 58]
+    options.fault_window = (55, 60)
+    assert check_fresh()["baseline"]["fault_window"] == [55, 60]
+    thresholds.write_bytes(b'{"tracking":{"yaw_rmse_deg":{"warn":0.1,"fail":0.2}}}')
+    assert check_fresh()["baseline"]["status"] == "FAIL"
+    gates.write_bytes(b'{"landing_cep_cm":{"max":0.5}}')
+    assert check_fresh()["verdict"] == "FAIL"
+    data = sitl_fixture.read_bytes()
+    base.write_bytes(data[:data.index(b"\xa3\x95", int(len(data) * .94))])
+    assert check_fresh()["baseline"]["bytes"] < len(data)
+    base.unlink()
+    with pytest.raises(diff.DiffError, match="file not found"):
+        next(cards)
+
+
+def test_batch_rechecks_json_and_rejects_mid_comparison_changes(tmp_path, sitl_analysis, monkeypatch):
+    base = write_json(sitl_analysis.scorecard, tmp_path / "base.json")
+    candidate = write_json(sitl_analysis.scorecard, tmp_path / "candidate.json")
+    cards = diff.compare_many(base, [candidate] * 4, AnalyzeOptions())
+    first = next(cards)
+    write_json({**sitl_analysis.scorecard, "score": 12}, base)
+    assert next(cards)["baseline"]["score"] == 12 != first["baseline"]["score"]
+    write_json({**sitl_analysis.scorecard, "score": 34}, candidate)
+    assert next(cards)["candidate"]["score"] == 34
+    original = diff.load_side
+
+    def replace_during_read(path, options):
+        side = original(path, options)
+        base.write_bytes(b"{}")
+        return side
+
+    monkeypatch.setattr(diff, "load_side", replace_during_read)
+    with pytest.raises(diff.DiffError, match="changed during analysis"):
+        next(cards)
 
 
 class Checker(html.parser.HTMLParser):

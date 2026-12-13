@@ -16,6 +16,7 @@ limit on how much worse than the baseline the candidate may be (``max_increase``
 from __future__ import annotations
 
 import copy
+from dataclasses import astuple
 import json
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import yaml
 
 from . import __version__
 from .scorecard import SCHEMA as SCORECARD_SCHEMA
-from .scorecard import AnalyzeOptions, analyze_file
+from .scorecard import AnalyzeOptions, analyze_file, file_sha256
 
 SCHEMA = "ftm.diff/1"
 PASS, FAIL, NA = "PASS", "FAIL", "NA"
@@ -111,6 +112,31 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
             raise DiffError(f"{path.name} is not a scorecard (expected schema {SCORECARD_SCHEMA})")
         return data
     return analyze_file(path, options).scorecard
+
+
+def _batch_key(baseline: Path, options: AnalyzeOptions, gates_path):
+    """Snapshot the dependencies of a reusable baseline, including optional file absence."""
+    paths = [baseline]
+    if baseline.name and baseline.suffix.lower() != ".json":
+        paths.append(baseline.with_suffix(".run.json"))
+    paths.extend(Path(p) for p in (options.thresholds_path, options.companion_jsonl, gates_path) if p)
+    return astuple(options), [(p, file_sha256(p) if p.is_file() else None) for p in paths]
+
+
+def compare_many(baseline, candidates, options: AnalyzeOptions, gates_path=None):
+    """Yield cards in input order. Only this iterator holds the previous baseline."""
+    baseline = Path(baseline)
+    previous = None
+    for candidate in candidates:
+        key = _batch_key(baseline, options, gates_path)
+        gates = load_gates(gates_path)
+        if key != previous:
+            base = load_side(baseline, options)
+        side = load_side(candidate, options)
+        if key != _batch_key(baseline, options, gates_path):
+            raise DiffError("baseline or comparison settings changed during analysis, retry with stable inputs")
+        previous = key
+        yield compare(base, side, gates)
 
 
 def _value(scorecard: dict, path: tuple):

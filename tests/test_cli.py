@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -105,6 +106,62 @@ def test_diff_command_exit_codes(capsys, sitl_fixture, tmp_path):
     code, _out, _err = run(capsys, "diff", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates),
                            "--report-only")
     assert code == 0
+
+
+def test_batch_matches_separate_diffs(capsys, sitl_fixture, sitl_analysis, tmp_path, monkeypatch):
+    from flight_time_machine import diff, scorecard
+    base = str(sitl_fixture)
+    bad = json.loads(json.dumps(sitl_analysis.scorecard))
+    bad["metrics"]["landing"]["cep50_cm"] = 500
+    candidate = str(scorecard.write_json(bad, tmp_path / "candidate.json"))
+    candidates = [candidate, base, base]
+    pattern = str(tmp_path / "report-{index}")
+    args = ["--json-out", pattern + ".json", "--html-out", pattern + ".html"]
+    expected = []
+    reports = {}
+    for index, path in enumerate(candidates, 1):
+        outputs = [arg.replace("{index}", str(index)) for arg in args]
+        code, out, err = run(capsys, "diff", base, path, *outputs)
+        assert code == (1 if index == 1 else 0) and not err
+        expected.append(out)
+        for name in outputs[1::2]:
+            reports[name] = Path(name).read_bytes()
+            Path(name).write_bytes(b"old")
+
+    loads = []
+    original = diff.analyze_file
+
+    def counted(path, options):
+        loads.append(path)
+        return original(path, options)
+
+    monkeypatch.setattr(diff, "analyze_file", counted)
+    assert run(capsys, "diff-batch", base, *candidates, *args) == (1, "".join(expected), "")
+    assert loads == [sitl_fixture] * 3  # one baseline, both log candidates
+    assert all(Path(name).read_bytes() == data for name, data in reports.items())
+    assert run(capsys, "diff-batch", base, candidate, "--report-only")[0] == 0
+    assert len(loads) == 4  # a new command starts fresh
+
+
+def test_batch_errors_keep_earlier_reports(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text("{}", encoding="utf-8")
+    pattern = str(tmp_path / "diff-{index}.json")
+    for path in (wrong, tmp_path / "missing.bin"):
+        single = run(capsys, "diff", base, str(path))
+        assert single[0] == 2
+        target = tmp_path / "diff-2.json"
+        target.write_bytes(b"previous")
+        code, out, err = run(capsys, "diff-batch", base, base, str(path), base, "--json-out", pattern)
+        assert code == 2 and err == single[2] and out.count("verdict:") == 1
+        assert json.loads((tmp_path / "diff-1.json").read_bytes())["schema"] == "ftm.diff/1"
+        assert target.read_bytes() == b"previous" and not (tmp_path / "diff-3.json").exists()
+    for args in (["--json-out", base], ["--json-out", pattern, "--html-out", pattern],
+                 ["--json-out", pattern, "--gates", str(tmp_path / "diff-2.json")]):
+        code, out, err = run(capsys, "diff-batch", base, base, base, *args)
+        assert code == 2 and not out and "batch output" in err
 
 
 def test_replay_compare_mode_with_existing_logs(capsys, sitl_fixture, tmp_path):

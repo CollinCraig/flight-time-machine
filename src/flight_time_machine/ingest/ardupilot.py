@@ -50,7 +50,17 @@ def _text(value) -> str:
 def load(path: str | Path) -> FlightLog:
     """Read a DataFlash log into a FlightLog. Unknown and missing message types are skipped."""
     path = Path(path)
+    # Release the memory map before the next comparison, even on a parse error.
     reader = _open(path)
+    try:
+        return _read_flight(path, reader)
+    finally:
+        close = getattr(reader, "close", None)
+        if close is not None:
+            close()
+
+
+def _read_flight(path: Path, reader) -> FlightLog:
     log = FlightLog(path=str(path), autopilot="ardupilot")
     rows: dict[str, list] = defaultdict(list)
     seen_params: set[str] = set()

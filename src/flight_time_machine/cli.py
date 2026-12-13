@@ -16,6 +16,7 @@ EPILOG = """examples:
   ftm replay --mission nominal-box --out runs/nominal.bin
   ftm inject --log runs/nominal.bin --profile gps-dropout --out runs/gps_dropout.bin
   ftm diff runs/nominal.bin runs/gps_dropout.bin --json-out diff.json --html-out diff.html
+  ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out diff-{index}.json
   ftm replay --baseline runs/nominal.bin --candidate runs/gps_dropout.bin --html-out diff.html
   ftm hil selftest
 
@@ -55,11 +56,12 @@ def _add_sitl_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--keep-workdir", action="store_true", help="do not delete the simulator's temporary directory")
 
 
-def _add_gate_options(parser: argparse.ArgumentParser) -> None:
+def _add_gate_options(parser: argparse.ArgumentParser, *, batch=False) -> None:
     group = parser.add_argument_group("regression gates")
     group.add_argument("--gates", metavar="FILE", help="YAML or JSON file with gate limits")
-    group.add_argument("--json-out", metavar="FILE", help="write the diff card as JSON")
-    group.add_argument("--html-out", metavar="FILE", help="write the diff card as one offline HTML file")
+    suffix = " (include {index} for the 1-based candidate number)" if batch else ""
+    group.add_argument("--json-out", metavar="FILE", help="write the diff card as JSON" + suffix)
+    group.add_argument("--html-out", metavar="FILE", help="write the diff card as one offline HTML file" + suffix)
     group.add_argument("--report-only", action="store_true", help="exit 0 even when a gate fails")
 
 
@@ -168,10 +170,15 @@ def _fly(args, plan, fault, out: Path) -> dict:
 
 def _diff(args, baseline: str, candidate: str) -> int:
     from . import diff
-    from .report import diffcard
     options = _analyze_options(args)
     gates = diff.load_gates(args.gates)
     card = diff.compare(diff.load_side(baseline, options), diff.load_side(candidate, options), gates)
+    return _report_diff(card, args.json_out, args.html_out, args.report_only)
+
+
+def _report_diff(card, json_out, html_out, report_only) -> int:
+    from . import diff
+    from .report import diffcard
     say(f"baseline:  {card['baseline']['file']}  ({card['baseline']['status']}, score {card['baseline']['score']})")
     say(f"candidate: {card['candidate']['file']}  ({card['candidate']['status']}, score {card['candidate']['score']})")
     say()
@@ -184,11 +191,11 @@ def _diff(args, baseline: str, candidate: str) -> int:
             say(f"        {gate['reason']}")
     say()
     say(f"verdict: {card['verdict']}  ({card['summary']})")
-    if args.json_out:
-        say(f"diff card: {diff.write_json(card, args.json_out)}")
-    if args.html_out:
-        say(f"diff card: {diffcard.write(card, args.html_out)}")
-    return EXIT_GATE if card["verdict"] == "FAIL" and not args.report_only else EXIT_OK
+    if json_out:
+        say(f"diff card: {diff.write_json(card, json_out)}")
+    if html_out:
+        say(f"diff card: {diffcard.write(card, html_out)}")
+    return EXIT_GATE if card["verdict"] == "FAIL" and not report_only else EXIT_OK
 
 
 def cmd_replay(args) -> int:
@@ -230,6 +237,39 @@ def cmd_inject(args) -> int:
 
 def cmd_diff(args) -> int:
     return _diff(args, args.baseline, args.candidate)
+
+
+def _batch_outputs(args):
+    """Resolve all output names before writing, including aliases of later inputs."""
+    inputs = [Path(p) for p in [args.baseline, *args.candidates]]
+    inputs.extend([p.with_suffix(".run.json") for p in inputs if p.name and p.suffix.lower() != ".json"])
+    inputs.extend(Path(p) for p in (args.thresholds, args.gates) if p)
+    reserved = {p.resolve() for p in inputs}
+    for index in range(1, len(args.candidates) + 1):
+        pair = []
+        for pattern in (args.json_out, args.html_out):
+            if pattern is None:
+                pair.append(None)
+                continue
+            if "{index}" not in pattern:
+                raise ValueError("batch output paths must include {index}")
+            name = pattern.replace("{index}", str(index))
+            path = Path(name).resolve()
+            if path in reserved or (path.exists() and any(p.exists() and p.samefile(path) for p in reserved)):
+                raise ValueError(f"batch output conflicts with an input or another output: {name}")
+            reserved.add(path)
+            pair.append(name)
+        yield pair
+
+
+def cmd_diff_batch(args) -> int:
+    from . import diff
+    outputs = list(_batch_outputs(args))
+    cards = diff.compare_many(args.baseline, args.candidates, _analyze_options(args), args.gates)
+    status = EXIT_OK
+    for card, (json_out, html_out) in zip(cards, outputs, strict=True):
+        status = max(status, _report_diff(card, json_out, html_out, args.report_only))
+    return status
 
 
 def cmd_plan(args) -> int:
@@ -407,6 +447,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_analysis_options(p)
     _add_gate_options(p)
     p.set_defaults(run=cmd_diff)
+
+    p = commands.add_parser("diff-batch", help="compare several candidates against one shared baseline")
+    p.add_argument("baseline", help="baseline log or scorecard")
+    p.add_argument("candidates", nargs="+", metavar="CANDIDATE", help="candidate logs or scorecards in order")
+    _add_analysis_options(p)
+    _add_gate_options(p, batch=True)
+    p.set_defaults(run=cmd_diff_batch)
 
     p = commands.add_parser("plan", help="extract the replay timeline from a log")
     p.add_argument("log")
