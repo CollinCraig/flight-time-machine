@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 
@@ -116,7 +116,9 @@ def test_batch_matches_separate_diffs(capsys, sitl_fixture, sitl_analysis, tmp_p
     bad = json.loads(json.dumps(sitl_analysis.scorecard))
     bad["metrics"]["landing"]["cep50_cm"] = 500
     candidate = str(scorecard.write_json(bad, tmp_path / "candidate.json"))
-    candidates = [candidate, base, base]
+    repeated = tmp_path / "repeat.bin"
+    repeated.write_bytes(sitl_fixture.read_bytes())
+    candidates = [candidate, str(repeated), str(repeated)]
     pattern = str(tmp_path / "report-{index}")
     args = ["--json-out", pattern + ".json", "--html-out", pattern + ".html"]
     expected = []
@@ -139,7 +141,7 @@ def test_batch_matches_separate_diffs(capsys, sitl_fixture, sitl_analysis, tmp_p
 
     monkeypatch.setattr(diff, "analyze_file", counted)
     assert run(capsys, "diff-batch", base, *candidates, *args) == (1, "".join(expected), "")
-    assert loads == [sitl_fixture] * 3  # one baseline, both log candidates
+    assert loads == [sitl_fixture, repeated, repeated]
     assert all(Path(name).read_bytes() == data for name, data in reports.items())
     assert run(capsys, "diff-batch", base, candidate, "--report-only")[0] == 0
     assert len(loads) == 4  # a new command starts fresh
@@ -277,6 +279,19 @@ def test_malformed_json_names_the_file(capsys, tmp_path, sitl_analysis):
     assert code == 2 and "broken.json" in err and out.count("verdict: PASS") == 1
 
 
+def test_oversized_gate_integer(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine import diff
+    card = json.loads(json.dumps(sitl_analysis.scorecard))
+    card["metrics"]["landing"]["cep50_cm"] = 10**399
+    bad = tmp_path / "huge.json"
+    bad.write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(diff.DiffError, match=r"huge\.json: invalid landing\.cep50_cm"):
+        diff.load_side(bad)
+    for cmd in ("diff", "diff-batch"):
+        code, out, err = run(capsys, cmd, str(bad), "unread.bin", "--report-only")
+        assert code == 2 and not out and "huge.json: invalid landing.cep50_cm" in err
+
+
 def test_invalid_gate_limits(capsys, tmp_path, sitl_fixture):
     gates = tmp_path / "limits.yaml"
     from flight_time_machine import diff
@@ -321,7 +336,46 @@ def test_batch_preflights_case_aliases(tmp_path, monkeypatch):
             list(cli._batch_outputs(args))
     else:
         assert list(cli._batch_outputs(args)) == [["new-1", "NEW-1"]]
+    monkeypatch.setattr(cli, "_case_insensitive", lambda path: True)
+    with pytest.raises(ValueError, match="batch output"):
+        list(cli._batch_outputs(args))
     assert list(tmp_path.iterdir()) == [target] and target.read_bytes() == b"keep"
+
+
+def test_batch_case_probe_fails_closed(tmp_path, monkeypatch):
+    import tempfile
+
+    def denied(**kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", denied)
+    assert cli._case_insensitive(tmp_path / "out.json")
+    assert cli._case_insensitive(Path(tmp_path.anchor))
+
+
+def test_windows_batch_components():
+    for text in ("out.json.", "out.json ", "dir. /out", "out:stream", r"\\?\C:\out"):
+        assert cli._ambiguous_windows_path(PureWindowsPath(text))
+    assert not cli._ambiguous_windows_path(PureWindowsPath(r"C:\dir\..\new file.json"))
+
+
+def test_batch_aliases_preserve_inputs_and_outputs(capsys, tmp_path, sitl_analysis, monkeypatch):
+    from flight_time_machine.scorecard import write_json
+    monkeypatch.chdir(tmp_path)
+    base = write_json(sitl_analysis.scorecard, Path("caf\u00e9-1.json"))
+    original = base.read_bytes()
+    aliases = [("r\u00e9sult-{index}.json", "re\u0301sult-{index}.json"),
+               ("caf\u00e9-{index}", "cafe\u0301-{index}/child"),
+               ("new-{index}", "cafe\u0301-{index}.json")]
+    if sys.platform == "win32":
+        for suffix in (".", " "):
+            aliases.append(("out-{index}.json", "out-{index}.json" + suffix))
+            aliases.append(("new-{index}", "caf\u00e9-{index}.json" + suffix))
+    for first, second in aliases:
+        for a, b in ((first, second), (second, first)):
+            code, out, err = run(capsys, "diff-batch", str(base), str(base), "--json-out", a, "--html-out", b)
+            assert code == 2 and not out and "batch output" in err
+            assert len(list(tmp_path.iterdir())) == 1 and base.read_bytes() == original
 
 
 def test_batch_preflights_directory_conflicts(capsys, tmp_path, sitl_analysis):

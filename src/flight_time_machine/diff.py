@@ -141,8 +141,13 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
         raise DiffError(f"{path.name}: status=NA, available subsystems=0")
     for _, _, _, (section, field) in GATE_INFO.values():
         value = metrics.get(section, {}).get(field)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                  or not math.isfinite(value)):
+        if value is None:
+            continue
+        try:
+            valid = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
             raise DiffError(f"{path.name}: invalid {section}.{field}")
     return data
 
