@@ -96,10 +96,19 @@ def load_gates(path: str | Path | None, overrides: dict | None = None) -> dict:
         for name, limits in data.items():
             if name not in GATE_INFO:
                 raise DiffError(f"unknown gate {name!r}: choose from {', '.join(GATE_INFO)}")
-            gates[name].update({k: float(v) for k, v in limits.items() if k in ("max", "max_increase")})
+            if not isinstance(limits, dict):
+                raise DiffError(f"{path.name}: invalid {name}")
+            gates[name].update({k: _finite_float(v) for k, v in limits.items() if k in ("max", "max_increase")})
     for name, limits in (overrides or {}).items():
         gates[name].update(limits)
     return gates
+
+
+def _finite_float(text: str | float | int) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
 
 
 def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
@@ -108,7 +117,11 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
     if not path.is_file():
         raise DiffError(f"file not found: {path.name}")
     if path.suffix.lower() == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"), parse_float=_finite_float,
+                              parse_constant=_finite_float)
+        except ValueError as error:
+            raise DiffError(f"{path.name}: {error}") from None
         if not isinstance(data, dict) or data.get("schema") != SCORECARD_SCHEMA:
             raise DiffError(f"{path.name} is not a scorecard (expected schema {SCORECARD_SCHEMA})")
     else:
@@ -220,6 +233,9 @@ def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
         graded = [r["status"] for r in members if r["status"] != NA]
         groups[group] = FAIL if FAIL in graded else PASS if graded else NA
     failed = [r for r in results if r["status"] == FAIL]
+    graded_count = sum(r["status"] != NA for r in results)
+    if not graded_count:
+        raise DiffError(f"{candidate['log']['file']}: 0 graded gates")
     rows = []
     for label, unit, digits, path in COMPARED:
         base, cand = _value(baseline, path), _value(candidate, path)
@@ -229,9 +245,9 @@ def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
         "schema": SCHEMA,
         "generator": {"name": "flight-time-machine", "version": __version__},
         "verdict": FAIL if failed else PASS,
-        "summary": (f"{len(failed)} of {len([r for r in results if r['status'] != NA])} gates failed: "
+        "summary": (f"{len(failed)} of {graded_count} gates failed: "
                     + "; ".join(f"{r['label']} ({r['reason']})" for r in failed)) if failed else
-                   f"all {len([r for r in results if r['status'] != NA])} graded gates passed",
+                   f"all {graded_count} graded gates passed",
         "groups": groups,
         "gates": results,
         "gate_limits": gates,

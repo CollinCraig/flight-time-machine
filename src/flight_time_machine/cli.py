@@ -245,6 +245,7 @@ def _batch_outputs(args):
     inputs.extend([p.with_suffix(".run.json") for p in inputs if p.name and p.suffix.lower() != ".json"])
     inputs.extend(Path(p) for p in (args.thresholds, args.gates) if p)
     reserved = {p.resolve() for p in inputs}
+    directories = {parent for path in reserved for parent in path.parents}
     for index in range(1, len(args.candidates) + 1):
         pair = []
         for pattern in (args.json_out, args.html_out):
@@ -255,9 +256,12 @@ def _batch_outputs(args):
                 raise ValueError("batch output paths must include {index}")
             name = pattern.replace("{index}", str(index))
             path = Path(name).resolve()
-            if path in reserved or (path.exists() and any(p.exists() and p.samefile(path) for p in reserved)):
+            if (path in reserved or path in directories or path.is_dir()
+                    or any(parent in reserved or parent.is_file() for parent in path.parents)
+                    or (path.exists() and any(p.exists() and p.samefile(path) for p in reserved))):
                 raise ValueError(f"batch output conflicts with an input or another output: {name}")
             reserved.add(path)
+            directories.update(path.parents)
             pair.append(name)
         yield pair
 

@@ -249,3 +249,68 @@ def test_output_survives_a_narrow_console_encoding(sitl_fixture):
                           capture_output=True, timeout=300, env={**__import__("os").environ,
                                                                  "PYTHONIOENCODING": "ascii"})
     assert done.returncode == 0 and b"overall: PASS" in done.stdout
+
+
+def test_nonfinite_json_numbers_are_rejected_before_reporting(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
+    text = Path(base).read_text(encoding="utf-8")
+    assert '"cep50_cm"' in text
+    pattern = str(tmp_path / "diff-{index}.json")
+    for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+        card = json.loads(text)
+        card["metrics"]["battery"]["ir_mohm"] = 12345.5   # informational row, not a gate
+        bad = tmp_path / "bad.json"
+        bad.write_text(json.dumps(card).replace("12345.5", token), encoding="utf-8")
+        for command, args in (("diff", [base, str(bad)]), ("diff", [str(bad), base]),
+                              ("diff-batch", [base, str(bad), "--json-out", pattern])):
+            code, out, err = run(capsys, command, *args)
+            assert code == 2 and not out and "bad.json" in err and "non-finite" in err, (token, command, err)
+        assert not (tmp_path / "diff-1.json").exists()
+
+
+def test_malformed_json_names_the_file(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
+    broken = tmp_path / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+    code, out, err = run(capsys, "diff-batch", base, base, str(broken))
+    assert code == 2 and "broken.json" in err and out.count("verdict: PASS") == 1
+
+
+def test_invalid_gate_limits(capsys, tmp_path, sitl_fixture):
+    gates = tmp_path / "limits.yaml"
+    for limits in ("{max: .nan}", "{max_increase: .inf}", "null"):
+        gates.write_text(f"landing_cep_cm: {limits}", encoding="utf-8")
+        code, out, err = run(capsys, "diff-batch", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates))
+        assert code == 2 and not out and "AttributeError" not in err
+
+
+def test_zero_graded_gates_is_not_a_pass(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
+    card = json.loads(json.dumps(sitl_analysis.scorecard))
+    for section in ("estimator", "tracking", "landing"):
+        card["metrics"][section] = {"available": False, "reason": "not logged"}
+    assert card["status"] != "NA"
+    partial = str(write_json(card, tmp_path / "partial.json"))
+    out_json = tmp_path / "card.json"
+    code, out, err = run(capsys, "diff", base, partial, "--json-out", str(out_json))
+    assert code == 2 and not out and "0 graded gates" in err and not out_json.exists()
+    assert run(capsys, "diff", base, partial, "--report-only")[0] == 2
+    code, out, err = run(capsys, "diff-batch", base, base, partial)
+    assert code == 2 and out.count("verdict: PASS") == 1 and "0 graded gates" in err
+    assert run(capsys, "diff", partial, base)[0] == 0   # a sparse baseline still grades absolute limits
+
+
+def test_batch_preflights_directory_conflicts(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
+    (tmp_path / "dir-2").mkdir()
+    (tmp_path / "file-2").write_bytes(b"keep")
+    report = str(tmp_path / "report-{index}")
+    for other in ("dir-{index}", "file-{index}/child", "report-{index}/child"):
+        code, out, err = run(capsys, "diff-batch", base, base, base, "--json-out", report,
+                             "--html-out", str(tmp_path / other))
+        assert code == 2 and not out and "batch output" in err
+        assert not (tmp_path / "report-1").exists()
