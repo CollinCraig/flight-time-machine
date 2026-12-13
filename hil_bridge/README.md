@@ -14,7 +14,7 @@ frame.
 | Host library | `src/flight_time_machine/hil/` (`protocol`, `bridge`, `feeder`, `device`, `selftest`) |
 | Commands | `ftm hil selftest`, `ftm hil feed`, `ftm hil monitor` |
 
-Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,484 bytes, 24 percent of
+Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,444 bytes, 24 percent of
 flash, 10,148 bytes of RAM with core 1.6.0). The PC tests compare the device logic's output byte
 for byte with the Python model (see [Tests](#tests)). It has **not** yet been run on a physical
 board in this repository. Complete the bring-up checks below before trusting it on a bench.
@@ -34,9 +34,11 @@ board in this repository. Complete the bring-up checks below before trusting it 
 - **Battery sag simulation.** `BATT_SIM` models a pack as `V = rest - I * R - extra sag`. The
   resting voltage comes from the host, the replayed flight, or the A0 potentiometer (12.80 V to
   16.80 V, a 4S pack). The load current comes from the command or the replayed flight.
-- **Heartbeat, status and acknowledgments.** Every command is answered with `ACK` (`OK`,
-  `BAD_LENGTH`, `UNSUPPORTED`, `DENIED` or `BAD_VALUE`). `STATUS` goes out at 2 Hz with the active
-  faults, pack voltage and receive counters. `IMU_STATE` goes out at 50 Hz.
+- **Heartbeat, status and acknowledgments.** Fault and clear commands (`IMU_INJECT`, `GPS_FAULT`,
+  `BATT_SIM`, `CLEAR_FAULTS`) and rejected frames are answered with `ACK` (`OK`, `BAD_LENGTH`,
+  `UNSUPPORTED`, `DENIED` or `BAD_VALUE`). `REQUEST_STATUS` is answered with `STATUS`;
+  `HEARTBEAT` and `REPLAY_SAMPLE` take no reply. `STATUS` also goes out at 2 Hz with the active
+  faults, pack voltage and receive counters, and `IMU_STATE` goes out at 50 Hz.
 
 ## Wiring
 
@@ -134,10 +136,11 @@ The bridge injects faults on purpose, so the ways out are simple and local to th
    the same pass of the main loop, turns the red LED on and makes the board refuse `IMU_INJECT`,
    `GPS_FAULT` and `BATT_SIM` with `DENIED`. Only `CLEAR_FAULTS`, sent with the button released,
    unlatches it. A press shorter than a loop pass is still caught by the interrupt.
-2. **Host watchdog.** If no valid frame arrives for 1500 ms (cable pulled, PC asleep, program
-   crashed) the board drops every injection and the replay source and blinks the red LED. It
-   reports again as soon as the host is back. `ftm hil` sends a heartbeat every 500 ms.
-3. **The servo output is never driven.** D10 is held at the safe angle from `setup()` on.
+2. **Host watchdog.** If no valid frame arrives for 1500 ms (host stops sending, PC asleep, or
+   program crashed) the board drops every injection and the replay source and blinks the red LED.
+   It reports again as soon as the host is back. `ftm hil` sends a heartbeat every 500 ms.
+3. **The servo output stays fixed at the safe angle.** With `ENABLE_SERVO_HOLD` enabled by default,
+   `setup()` attaches D10 and holds it at 0 degrees (`SAFE_ANGLE`); no host command moves it.
 4. **SIM STOP is a firmware input.** It is not a hardwired power cutoff. Do not use this bridge
    as the safety device for anything that can hurt someone.
 
@@ -170,8 +173,8 @@ Work through this once per board. Stop at the first step that does not behave as
    press SW1: the red LED must turn on at once and the built-in LED must go off. The feed keeps
    running but the device now reports the plain replay data. Release the button; the latch holds
    until the feed ends and sends `CLEAR_FAULTS`.
-8. **Check the watchdog by hand.** During a feed, pull the USB cable for two seconds and plug it
-   back in, or stop the program with Ctrl+C: the red LED blinks within 1.5 s.
+8. **Check the watchdog by hand.** During a feed, stop the host program with Ctrl+C (leaving USB-C
+   connected so the board stays powered): the red LED blinks within 1.5 s.
 9. **Only then connect anything else** (servo power through JP1, an external stop contact on J6).
 
 ## Using it

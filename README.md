@@ -228,12 +228,13 @@ simulator version and the cleanup result.
 
 ## Replay
 
-`ftm replay --log flight.bin` reads the timeline from the log: home position, takeoff altitude,
-GUIDED position targets with their times relative to arming, the final `LAND` or `RTL`, and the
-airframe parameters of a simulated flight (pack voltage, resistance, vibration, logging mask).
-`ftm plan flight.bin` prints it; `--save-plan` (or `ftm plan --out`) writes it as YAML or JSON to
-edit and fly with `--mission`. A log without GUIDED targets (an AUTO mission, a manual flight, a
-PX4 log) replays the flown trajectory, resampled every 2 seconds, as position targets.
+`ftm replay --log flight.bin --out replay.bin` reads the timeline from the log: home position,
+takeoff altitude, GUIDED position targets with their times relative to arming, the final `LAND` or
+`RTL`, and the airframe parameters of a simulated flight (pack voltage, resistance, vibration,
+logging mask). `ftm plan flight.bin` prints it; `--save-plan FILE` (or `ftm plan flight.bin --out
+plan.yaml`) writes it as YAML or JSON to edit and fly with `--mission`. A log without GUIDED
+targets (an AUTO mission, a manual flight, a PX4 log) replays the flown trajectory, resampled every
+2 seconds, as position targets.
 
 Built-in missions: `hover` (5 m, `LAND` after 20 s) and `nominal-box` (15 m, a 20 m box, `RTL`
 after 60 s). See [examples/missions/hover_small_log.yaml](examples/missions/hover_small_log.yaml)
@@ -297,10 +298,12 @@ exists, a limit on how much worse than the baseline it may be (`max_increase`).
 | Landing CEP | `landing_cep_cm` | max 100 cm, increase 50 cm |
 
 `--gates FILE` overrides the defaults ([examples/gates/strict.yaml](examples/gates/strict.yaml)).
-A gate with no data on the candidate side is `NA`, not a pass. `--json-out` writes the card
-(schema `ftm.diff/1`); `--html-out` writes one offline page with the verdict, gate table,
-side-by-side metric table and overlaid charts of both flights. `--report-only` keeps exit status
-at `0` for pipelines that should not stop on a gate failure.
+A gate with no data on the candidate side is `NA`, not a pass; a candidate with zero gradable
+gates fails with exit `2` (even with `--report-only`), as do non-finite numbers in scorecard JSON
+or gate files and logs with no usable measurements. `--json-out` writes the card (schema
+`ftm.diff/1`); `--html-out` writes one offline page with the verdict, gate table, side-by-side
+metric table and overlaid charts of both flights. `--report-only` keeps exit status at `0` for
+pipelines that should not stop on a gate failure.
 
 ### Comparing several candidates
 
@@ -313,14 +316,15 @@ ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin \
 
 Include `{index}` (the 1-based candidate number) in each requested output path; the example above
 writes `diff-1.json` and `diff-1.html` for the first candidate, then `diff-2.json` and
-`diff-2.html` for the second. Output paths are checked up front so they cannot collide with each
-other or with any input, adjacent `.run.json`, `--thresholds` or `--gates` file. Repeated
-candidates get separate results.
+`diff-2.html` for the second. Before running, output templates are checked for `{index}`, for
+collisions with each other or with any input, adjacent `.run.json`, `--thresholds` or `--gates`
+file, and for directory or parent-file conflicts. Repeated candidates get separate results.
 
 `ftm diff-batch` takes the same analysis and gate options as `ftm diff`, and each side can be a
 log or a scorecard. It prints the diff cards in order and exits `1` if any gate fails, or `0` with
-`--report-only`. An invalid baseline or output path stops with exit `2` before writing any
-reports; a later candidate error stops with exit `2` and leaves earlier reports in place.
+`--report-only`. Preflight output-template errors, an invalid baseline or an invalid first
+candidate stop with exit `2` before writing any reports. A later candidate error or write-time
+I/O failure (such as a permission error) stops with exit `2` and leaves earlier reports in place.
 
 Within one `ftm diff-batch` process, the baseline stays in memory and each candidate is read
 afresh. Before reusing the baseline, `ftm` rechecks the baseline file bytes, adjacent `.run.json`
