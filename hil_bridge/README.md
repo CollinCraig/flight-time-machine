@@ -1,22 +1,23 @@
 # FTM HIL bridge
 
 Firmware and host tooling that turn an Arduino UNO R4 WiFi with the UNO R4 HIL shield and an
-LSM6DSOX breakout into a hardware-in-the-loop bridge for Flight Time-Machine. The PC streams a
-recorded flight to the board and commands faults; the board mixes them into its own sensor
-readings and reports what it did, over a framed binary serial protocol with a CRC on every frame.
+LSM6DSOX breakout into a hardware-in-the-loop bridge for [Flight Time-Machine](../README.md). The
+PC streams a recorded flight to the board and commands faults; the board mixes them into its own
+sensor readings and reports what it did over a framed binary serial protocol with a CRC on every
+frame.
 
 | Part | Where |
 | --- | --- |
-| Arduino sketch | `firmware/ftm_hil_bridge/ftm_hil_bridge.ino` (hardware I/O only) |
-| Protocol and device logic | `firmware/ftm_hil_bridge/ftm_protocol.h`, `ftm_core.h` (plain C99, no dependencies) |
-| PC test harness for the device logic | `firmware/host_test/ftm_core_harness.c` |
+| Arduino sketch | [firmware/ftm_hil_bridge/ftm_hil_bridge.ino](firmware/ftm_hil_bridge/ftm_hil_bridge.ino) (hardware I/O only) |
+| Protocol and device logic | [firmware/ftm_hil_bridge/ftm_protocol.h](firmware/ftm_hil_bridge/ftm_protocol.h), [firmware/ftm_hil_bridge/ftm_core.h](firmware/ftm_hil_bridge/ftm_core.h) (plain C99, no dependencies) |
+| PC test harness for the device logic | [firmware/host_test/ftm_core_harness.c](firmware/host_test/ftm_core_harness.c) |
 | Host library | `src/flight_time_machine/hil/` (`protocol`, `bridge`, `feeder`, `device`, `selftest`) |
 | Commands | `ftm hil selftest`, `ftm hil feed`, `ftm hil monitor` |
 
 Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,484 bytes, 24 percent of
-flash, 10,148 bytes of RAM with core 1.6.0). The PC tests compare the device logic's output
-byte for byte with the Python model (see "Tests"). It has **not** yet been run on a physical board in this
-repository. Do the bring-up checks below before trusting it on your bench.
+flash, 10,148 bytes of RAM with core 1.6.0). The PC tests compare the device logic's output byte
+for byte with the Python model (see [Tests](#tests)). It has **not** yet been run on a physical
+board in this repository. Complete the bring-up checks below before trusting it on a bench.
 
 ## What the bridge does
 
@@ -33,9 +34,9 @@ repository. Do the bring-up checks below before trusting it on your bench.
 - **Battery sag simulation.** `BATT_SIM` models a pack as `V = rest - I * R - extra sag`. The
   resting voltage comes from the host, the replayed flight, or the A0 potentiometer (12.80 V to
   16.80 V, a 4S pack). The load current comes from the command or the replayed flight.
-- **Heartbeat, status and acknowledgements.** Every command is answered with `ACK` (OK,
-  BAD_LENGTH, UNSUPPORTED, DENIED or BAD_VALUE). `STATUS` goes out at 2 Hz with the active faults,
-  the pack voltage and the receive counters. `IMU_STATE` goes out at 50 Hz.
+- **Heartbeat, status and acknowledgments.** Every command is answered with `ACK` (`OK`,
+  `BAD_LENGTH`, `UNSUPPORTED`, `DENIED` or `BAD_VALUE`). `STATUS` goes out at 2 Hz with the active
+  faults, pack voltage and receive counters. `IMU_STATE` goes out at 50 Hz.
 
 ## Wiring
 
@@ -85,7 +86,7 @@ for the next sync, so it recovers from garbage, a truncated frame or a corrupted
 without losing the frames behind it.
 
 Units: acceleration in milli-g (mg), angular rate in tenths of a degree per second, voltage in
-millivolts, current in centiamps, resistance in milliohms, glitch offsets in decimetres.
+millivolts, current in centiamps, resistance in milliohms, glitch offsets in decimeters.
 
 ### Host to device
 
@@ -108,10 +109,10 @@ millivolts, current in centiamps, resistance in milliohms, glitch offsets in dec
 | `0x82` | IMU_STATE | 16 | `i16[3] accel_mg`, `i16[3] gyro`, `u16 clip_count`, `u8 flags` (bit 0 clipped, bit 1 from replay), `u8 reserved` |
 | `0x83` | FAULT_EVENT | 4 | `u8 kind`, `u8 detail`, `u16 reserved` |
 
-STATUS flags: bit 0 IMU present, bit 1 SIM STOP latched, bit 2 watchdog expired, bit 3 replay
+`STATUS` flags: bit 0 IMU present, bit 1 SIM STOP latched, bit 2 watchdog expired, bit 3 replay
 active, bit 4 GPS fault active, bit 5 battery simulation active, bit 6 IMU injection active.
 
-FAULT_EVENT kinds: 1 GPS fault began (detail = mode), 2 GPS fault ended, 3 SIM STOP pressed,
+`FAULT_EVENT` kinds: 1 GPS fault began (detail = mode), 2 GPS fault ended, 3 SIM STOP pressed,
 4 host watchdog expired, 5 SIM STOP released, 6 host is back after a watchdog expiry.
 
 ### Timing
@@ -123,9 +124,9 @@ FAULT_EVENT kinds: 1 GPS fault began (detail = mode), 2 GPS fault ended, 3 SIM S
 | Minimum gap between device frames | 6 ms (the UNO R4 WiFi USB bridge drops bytes when frames are sent back to back) |
 | Host watchdog | 1500 ms without a valid frame |
 | Replay source timeout | 500 ms without a REPLAY_SAMPLE |
-| Transmit queue | 16 frames; when full, telemetry is dropped first and an ACK is never dropped |
+| Transmit queue | 16 frames; when full, new IMU_STATE telemetry is dropped first, while ACKs, STATUS and FAULT_EVENT frames evict the oldest queued frame |
 
-## Safety behaviour
+## Safety behavior
 
 The bridge injects faults on purpose, so the ways out are simple and local to the board.
 
@@ -160,9 +161,11 @@ Work through this once per board. Stop at the first step that does not behave as
    that points up, a pack voltage that follows the potentiometer between 12800 mV and 16800 mV,
    `imu` in the flag list, and zero CRC errors. With the IMU unplugged the `imu` flag goes away
    and the readings are zero; that is a clean failure, not a hang.
-6. **Run the self-test:** `ftm hil selftest --port <PORT>`. It checks status, telemetry rate,
-   bias, noise and clip injection, a timed GPS fault, the battery model, the three refusal codes,
-   the host watchdog and the final clear. The built-in LED is on while an injection is active.
+6. **Run the self-test:** `ftm hil selftest --port <PORT>`. It runs the 10 hardware-safe steps:
+   status, telemetry rate, bias, noise and clip injection, a timed GPS fault, the battery model,
+   the three refusal codes, the host watchdog and the final clear. (The loopback-only CRC-flip
+   and simulated SIM STOP steps are skipped on serial ports.) The built-in LED is on while an
+   injection is active.
 7. **Check SIM STOP by hand.** Start an injection (`ftm hil feed <log> --port <PORT> --imu-noise-mg 50`),
    press SW1: the red LED must turn on at once and the built-in LED must go off. The feed keeps
    running but the device now reports the plain replay data. Release the button; the latch holds
@@ -173,7 +176,7 @@ Work through this once per board. Stop at the first step that does not behave as
 
 ## Using it
 
-```
+```sh
 ftm hil selftest                                   # mock device, no hardware
 ftm hil selftest --port COM5                       # real board (Linux: /dev/ttyACM0)
 ftm hil monitor --port COM5 --seconds 10
@@ -185,8 +188,8 @@ ftm hil feed flight.bin --port COM5 --max-seconds 30 --imu-noise-mg 40 --imu-cli
 `ftm hil feed` resamples the flight between arming and disarming at 50 Hz. If the log holds a
 fault window (a log made by `ftm inject`), a GPS dropout is triggered on the board over the same
 window. The stream depends only on the log and the options, so its SHA-256 is the same on every
-run. Without `--port` everything runs against `MockDevice`, a Python model of the firmware, with
-a simulated clock: useful for a dry run and for tests.
+run. Without `--port` everything runs against `MockDevice`, a Python model of the firmware with a
+simulated clock, useful for a dry run and for tests.
 
 From Python:
 
@@ -208,11 +211,11 @@ bridge.close()
 `pytest tests/test_hil_protocol.py tests/test_hil_loopback.py` covers:
 
 - the CRC check value, the frame layout byte by byte, every payload round trip, rejection of
-  every single-bit flip in a frame, and resynchronisation after garbage, truncation and a split
+  every single-bit flip in a frame, and resynchronization after garbage, truncation and a split
   sync;
-- the full host stack against the mock over an in-memory serial link: acknowledgement and
-  resend, a dead link, corrupted telemetry, exact noise and clip values, timed GPS faults, the
-  battery model, the SIM STOP latch, the watchdog, queue overflow, and a replay of a real log;
+- the full host stack against the mock over an in-memory serial link: acknowledgment and resend,
+  a dead link, corrupted telemetry, exact noise and clip values, timed GPS faults, the battery
+  model, the SIM STOP latch, the watchdog, queue overflow, and a replay of a tracked SITL log;
 - that the constants in `ftm_protocol.h` and `ftm_core.h` match the Python side;
 - **firmware parity:** `ftm_core.h` is compiled on the PC (`cc`, `gcc` or `clang`; on Windows
   `gcc` inside WSL) and driven with the exact byte and clock sequence of the self-test, of a
