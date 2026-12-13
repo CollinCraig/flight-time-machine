@@ -3,8 +3,9 @@
 [![CI](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml)
 
 Take a flight log, score its health, fly it again in a simulator with a fault switched on, and
-get a pass/fail card that says whether the vehicle coped. Use it when checking parameter changes,
-firmware updates or fault recovery in ArduCopter SITL before heading to the field.
+get a pass/fail card that says whether the simulated flight passed your recovery gates. Use it
+when checking parameter changes, firmware updates or fault recovery in ArduCopter SITL before
+heading to the field.
 
 `ftm` is one command-line tool with three jobs:
 
@@ -17,19 +18,17 @@ firmware updates or fault recovery in ArduCopter SITL before heading to the fiel
    same with a fault: GPS dropout, optical flow dropout, compass interference or failure, battery
    sag, or a degraded MAVLink link. `ftm diff` compares two flights against regression gates, and
    `ftm diff-batch` compares several candidates against one baseline in a single process.
-3. **HIL bridge.** The Arduino UNO R4 WiFi firmware and Python package use a CRC-protected serial
-   protocol to replay logged samples and inject IMU, GPS and battery faults. Today the board talks
-   only to the PC over USB serial (no autopilot is connected), the C99 firmware core is tested on
-   a PC against a Python mock, and the firmware has not yet run on a physical board. Nothing in
-   this repository has been verified on a real aircraft. See
-   [hil_bridge/README.md](hil_bridge/README.md).
+3. **HIL bridge (groundwork).** The Arduino UNO R4 WiFi firmware and Python package form a
+   PC-only serial fault-injection target today (not yet run on a board or wired to an autopilot;
+   see [Limits](#limits) and [hil_bridge/README.md](hil_bridge/README.md)).
 
-Nothing calls out to the network. The HTML reports are single files with inline SVG charts and no
-external resources.
+Nothing in this repository has been verified on a real aircraft. Normal operation requires no
+Internet connection (SITL runs over localhost TCP), and HTML reports are single files with inline
+SVG charts and no external resources.
 
 ## Install
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 or newer (CI tests Python 3.12 on Ubuntu).
 
 ```sh
 git clone https://github.com/CollinCraig/flight-time-machine.git
@@ -72,8 +71,9 @@ from the voltage and current records alone. (This tracked fixture logs IMU at 25
 size small, so its vibration spectrum stops at the 12.5 Hz Nyquist limit; higher-frequency motor
 and propeller vibration requires fast IMU logging such as `IMU_FAST`.)
 
-With an ArduCopter SITL binary available, the full simulation and diff loop is four commands
-(`ftm` creates output directories such as `runs/` automatically):
+With `FTM_ARDUCOPTER_BIN` set to an ArduCopter SITL binary (or passed via `--arducopter-bin`), the
+full simulation and diff loop is four commands (`ftm` creates output directories such as `runs/`
+automatically):
 
 ```sh
 ftm replay --mission nominal-box --out runs/nominal.bin
@@ -101,8 +101,12 @@ candidate: gps_dropout.bin  (FAIL, score 0.0)
   PASS  Altitude overshoot  Highest altitude above target                    0.070 ->     0.070 m
   PASS  Landing CEP         Landing CEP50                                    2.400 ->     3.460 cm
 
-verdict: FAIL  (2 of 6 gates failed: ...)
+verdict: FAIL  (2 of 6 gates failed: EKF failsafe or divergence events (candidate 2 count is above the limit 0 count); Airborne time without an absolute position (candidate 5.2 s is above the limit 0.5 s))
 ```
+
+In this GPS dropout, EKF3 stops receiving GPS innovations and drops absolute horizontal position,
+so the failsafe and position-lost gates catch it while barometric altitude overshoot and peak
+innovation ratio stay unchanged.
 
 ## Commands
 
@@ -215,9 +219,10 @@ Or set it in the environment:
 | `FTM_WSL_DISTRO` | Windows only: the WSL distribution that holds the binary (`--wsl-distro`). |
 | `FTM_SITL_DEFAULTS` | Optional vehicle defaults file (`--sitl-defaults`). Default: `copter.parm` in the ArduPilot tree next to the binary, else built-in values. |
 
-On Linux the binary runs as a normal child process. On Windows the default backend is WSL: the
-binary path is the path inside the distribution, and `ftm` talks to it over localhost TCP. From
-Git Bash set `MSYS_NO_PATHCONV=1` so the shell does not rewrite that Linux path.
+On Linux the binary runs as a normal child process. On Windows the default backend is WSL
+(`--sitl-backend auto`, or force `wsl`/`native`): the binary path is the path inside the
+distribution, and `ftm` talks to it over localhost TCP. From Git Bash set `MSYS_NO_PATHCONV=1` so
+the shell does not rewrite that Linux path.
 
 Each run:
 
@@ -226,8 +231,9 @@ Each run:
 - starts in its own session, with no console window and no MAVProxy;
 - is stopped, and its directory deleted, in a `finally` block on success, on error and on
   Ctrl+C. Cleanup targets only processes whose command line carries that run's directory name,
-  never by program name. Pass `--keep-workdir` or `--console-log FILE` to keep artifacts for
-  debugging.
+  never by program name. After a hard kill (`SIGKILL` or closed terminal), look for leftover
+  `ftm-sitl-*` directories in temp storage. Pass `--keep-workdir` or `--console-log FILE` to keep
+  artifacts for debugging.
 
 Next to each new log, `ftm` writes `<stem>.run.json` (for example, `nominal.run.json` next to
 `nominal.bin`, schema `ftm.run/1`) with the plan, the fault and its measured window, the
@@ -325,8 +331,8 @@ ftm diff runs/base_sag.bin runs/tuned_sag.bin --html-out runs/sag_regression.htm
 ### Comparing several candidates
 
 Use `ftm diff-batch` to compare one baseline against a sweep of existing candidate logs or
-scorecards in one command with one exit status, without re-parsing the baseline for each
-candidate. For example, after producing `runs/sag.bin` with
+scorecards with one command, one exit status, upfront output-conflict checks, and one in-memory
+baseline across the run. For example, after producing `runs/sag.bin` with
 `ftm inject --log runs/nominal.bin --profile battery-sag --out runs/sag.bin`:
 
 ```sh
@@ -355,11 +361,9 @@ cached across separate commands.
 
 ## HIL bridge
 
-`hil_bridge/` holds the Arduino sketch for the UNO R4 WiFi; `flight_time_machine.hil` is the host
-side. Today the bridge operates as a PC-to-board serial fault-injection target (no autopilot is
-connected), using a framed, versioned protocol checked with CRC-16/CCITT-FALSE. The device logic
-is plain C99 shared by the sketch and a PC test harness, and the test suite compares the harness
-output byte for byte against the Python model for the same inputs. Try it without hardware:
+`hil_bridge/` holds the Arduino UNO R4 WiFi sketch and plain C99 device core;
+`flight_time_machine.hil` is the host side (framed binary serial protocol with CRC-16/CCITT-FALSE,
+tested on a PC against the Python mock). Try it without hardware:
 
 ```
 $ ftm hil selftest
@@ -379,16 +383,17 @@ Wiring, packet format and bench bring-up safety checks are in
 
 - The **analysis** is a pure function of its inputs: the same log and options give the same
   scorecard, byte for byte.
-- The **replay stimulus** is deterministic: the same plan, the same fault window on the autopilot
-  clock, and the same seeded link impairment every time. The HIL stream has a fixed SHA-256.
+- The **replay inputs** are deterministic: the same plan, scheduled fault timestamps on the
+  autopilot clock, and seeded link impairment every time (actual command delivery still depends on
+  telemetry cadence and host scheduling). The HIL stream has a fixed SHA-256.
 - The **simulated flight is not bit-identical** from run to run. The simulator adds sensor noise
   and is paced by the host scheduler, so two replays of one timeline differ slightly. Measured on
-  one pair (the `nominal-box` mission, then a no-fault replay of its own log, ArduCopter
-  V4.8.0-dev, speedup 5): the two log files are not identical, air time 88.88 s on both, roll RMSE
-  0.399 and 0.397 deg, yaw RMSE 1.755 and 1.746 deg, pack resistance 25.20 and 25.19 mOhm, charge
-  555.4 and 554.9 mAh, landing CEP50 2.4 cm on both, all gates PASS. One pair only shows the order
-  of magnitude, not a full noise floor; run a few no-fault control replays on your setup before
-  tightening gate limits.
+  one pair (the `nominal-box` mission with a 24 mOhm simulated pack, then a no-fault replay of its
+  own log, ArduCopter V4.8.0-dev, speedup 5): the two log files are not identical, air time 88.88 s
+  on both, roll RMSE 0.399 and 0.397 deg, yaw RMSE 1.755 and 1.746 deg, pack resistance 25.20 and
+  25.19 mOhm, charge 555.4 and 554.9 mAh, landing CEP50 2.4 cm on both, all 5 gradable gates PASS
+  (recovery time is NA with no fault). One pair only shows the order of magnitude, not a full
+  noise floor; run a few no-fault control replays on your setup before tightening gate limits.
 
 ## Limits
 

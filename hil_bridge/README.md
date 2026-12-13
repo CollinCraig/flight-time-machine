@@ -1,11 +1,13 @@
 # FTM HIL bridge
 
-Firmware and host tooling that turn an Arduino UNO R4 WiFi with an LSM6DSOX breakout and a few
-bench controls into a serial fault-injection target for [Flight Time-Machine](../README.md). The
-PC streams a recorded flight to the board and commands faults; the board mixes them into its own
-sensor readings and reports what it did over a framed binary serial protocol with a CRC on every
-frame. Today the board talks only to the PC over USB serial (no autopilot is connected to its
-sensor pins).
+Firmware and host tooling for an Arduino UNO R4 WiFi serial fault-injection target (HIL
+groundwork) for [Flight Time-Machine](../README.md). The firmware has **not** yet run on a
+physical board, and today the board talks only to the PC over USB serial with no autopilot
+connected. When running on a board or mock, the PC streams recorded flight samples and commands
+faults over a CRC-protected binary serial protocol; incoming replay samples replace the local
+LSM6DSOX readings (falling back to the local sensor after 500 ms without samples), any active IMU
+fault injection is applied on top, and the resulting state is reported back to the PC. Forwarding
+injected state into a flight controller or sensor bus is planned work, not yet implemented.
 
 | Part | Where |
 | --- | --- |
@@ -16,9 +18,9 @@ sensor pins).
 | Commands | `ftm hil selftest`, `ftm hil feed`, `ftm hil monitor` |
 
 Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,444 bytes, 24 percent of
-flash, 10,148 bytes of RAM with core 1.6.0). The PC tests compare the device logic's output byte
-for byte with the Python model (see [Tests](#tests)). The firmware has not yet run on a physical
-board. Complete the bring-up checks below before trusting it on a bench.
+flash, 10,148 bytes of RAM with core 1.6.0 and `Servo` 1.3.0). The PC tests compare the device
+logic's output byte for byte with the Python model (see [Tests](#tests)). Complete the bring-up
+checks below before trusting it on a bench.
 
 ## What the bridge does
 
@@ -45,27 +47,30 @@ board. Complete the bring-up checks below before trusting it on a bench.
 
 ## Wiring
 
-The pin map matches a separate custom UNO R4 HIL shield (Rev 1.1; schematics and BOM are not in
-this repository). You can wire the same pins on a breadboard from the table below.
+The pin map matches a separate custom UNO R4 HIL shield (Rev 1.1; schematics, BOM and build status
+are not in this repository). You can wire the same pins on a breadboard from the table below.
 
 | Signal | UNO pin | Shield part | Notes |
 | --- | --- | --- | --- |
-| SIM STOP button | D2 | SW1, J6 (J_STOP), R4, R5, C2 | Button or external dry contact to GND. 10 k pull-up and 100 nF on the board, plus `INPUT_PULLUP`. Active low, on an interrupt. |
+| SIM STOP button | pin D2 | SW1, J6 (J_STOP), R4 (10 k pull-up), R5 (330 ohm series), C2 (100 nF) | Button or external dry contact to GND; `INPUT_PULLUP`, active low, on an interrupt. A direct breadboard button to GND without R5 reads ~0 ohm pressed. |
 | Battery potentiometer | A0 | RV1, C3 | 10 k, clockwise raises the voltage. 0 V to 5 V maps to 12.80 V to 16.80 V. |
-| Red LED | D8 | D1 through R1 (680R) | Solid: SIM STOP latched. Blinking: host watchdog expired. |
-| Green LED | D9 | D2 through R2 (680R) | Solid: host link alive. Blinking: replay stream active. |
-| Servo signal | D10 | J7 (J_SERVO) | Held at the safe angle (0 degrees). The bridge never moves it. |
-| IMU | SDA, SCL | J5 (J_IMU), Adafruit LSM6DSOX #4438 | I2C at 100 kHz, address 0x6A or 0x6B. `Wire` is tried first, then `Wire1` (Qwiic). |
-| Built-in LED | D13 | on the UNO | On while any injection is active. |
+| Red LED | pin D8 | LED D1 through R1 (680R) | Solid: SIM STOP latched. Blinking: host watchdog expired. |
+| Green LED | pin D9 | LED D2 through R2 (680R) | Solid: host link alive. Blinking: replay stream active. |
+| Servo signal | pin D10 | J7 (J_SERVO) | Held at the safe angle (0 degrees). The bridge never moves it. |
+| IMU | SDA, SCL, 5V, GND | J5 (J_IMU), Adafruit LSM6DSOX #4438 | Powered from 5V/GND; I2C at 100 kHz, address 0x6A or 0x6B. `Wire` is tried first, then `Wire1` (Qwiic). |
+| Built-in LED | pin D13 | on the UNO | On while any injection is active. |
+| Reset button | RESET | SW2 (on UNO) | Double-tap to enter the bootloader if upload fails. |
 | Host link | USB-C | on the UNO | USB serial, 115200 baud, 8N1. |
 
-Shield notes that matter here:
+Shield-only power and jumper notes (Rev 1.1 custom shield):
 
 - Fit the LSM6DSOX breakout chip side up with pin 1 (VIN) at the left of J5. Its STEMMA QT
   ports carry 5 V in this position: do not plug a 3.3 V-only board into them.
-- Servo power comes from `V_SERVO` through JP1. For a loaded servo put the shunt on 2-3 and feed
-  5 V into J9. Leave the shunt off if no servo is fitted. Never move the shunt onto 1-2 while
-  USB is live.
+- `JP1` selects `V_SERVO` power on the shield: pins `1-2` connect `V_SERVO` to UNO +5 V, while
+  pins `2-3` connect `V_SERVO` to the external 5 V input on `J9`. For a loaded servo put the shunt
+  on `2-3` and feed 5 V into `J9`. Leave the shunt off if no servo is fitted. Never move the shunt
+  onto `1-2` while USB is live (it ties the servo rail to USB +5 V and risks overcurrent or
+  back-feeding the host port).
 - Power the UNO from USB-C only.
 
 ## Packet format
@@ -150,20 +155,31 @@ The bridge injects faults on purpose, so the ways out are simple and local to th
 
 ## Bench bring-up
 
-Work through this once per board. Stop at the first step that does not behave as written.
+Expected readings below come from the circuit design, firmware source and Python mock; this
+checklist has not yet been executed on hardware. Work through it once per board and stop at the
+first step that does not behave as written.
 
-1. **Shield or breadboard first, no firmware.** With JP1 shunt removed and the servo and IMU
-   unplugged, run basic continuity and power checks: +5 V and GND not shorted, `V_SERVO` isolated
-   from +5 V, D2 reads about 10 k to +5 V released and about 330 ohm to GND pressed, A0 sweeps
-   from 0 V to 5 V.
+1. **Shield or breadboard first, no firmware.** With the servo and IMU unplugged (and `JP1` shunt
+   removed on the shield), run basic continuity and power checks: +5 V and GND not shorted,
+   `V_SERVO` isolated from +5 V (shield only), pin D2 reads about 10 k to +5 V released and about
+   330 ohm to GND pressed on the shield (or ~0 ohm on a direct breadboard button without R5), and
+   A0 sweeps from 0 V to 5 V.
 2. **Install prerequisites and build without uploading.** `Wire.h` comes from the
    `arduino:renesas_uno` core, and `Servo.h` comes from the Arduino `Servo` library (no Adafruit
    IMU library is required):
-   `arduino-cli core install arduino:renesas_uno`
-   `arduino-cli lib install Servo`
-   `arduino-cli compile --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
+
+   ```sh
+   arduino-cli core install arduino:renesas_uno
+   arduino-cli lib install Servo
+   arduino-cli compile --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge
+   ```
+
 3. **Upload** with the servo unplugged and nothing connected to J6:
-   `arduino-cli upload -p <PORT> --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge`
+
+   ```sh
+   arduino-cli upload -p <PORT> --fqbn arduino:renesas_uno:unor4wifi hil_bridge/firmware/ftm_hil_bridge
+   ```
+
    If the board stops answering, double-tap RESET (SW2) to enter the bootloader and upload again.
 4. **Open the port at 115200 baud only.** Opening a UNO R4 port at 1200 baud is the bootloader
    touch: the sketch stops and the board waits for an upload. `ftm hil` always opens at 115200.
@@ -183,8 +199,9 @@ Work through this once per board. Stop at the first step that does not behave as
    running but the device now reports the plain replay data. Release the button; the latch holds
    until the feed ends and sends `CLEAR_FAULTS`.
 8. **Check the watchdog by hand.** During a feed, stop the host program with Ctrl+C (leaving USB-C
-   connected so the board stays powered): the red LED blinks within 1.5 s.
-9. **Only then connect anything else** (servo power through JP1, an external stop contact on J6).
+   connected so the board stays powered): the red LED blinks after about 1.5 s.
+9. **Only then connect anything else** (servo power through JP1 on the shield, an external stop
+   contact on J6).
 
 ## Using it
 
@@ -211,11 +228,15 @@ from flight_time_machine.hil import protocol as p
 from flight_time_machine.ingest import load_log
 
 bridge = HilBridge(SerialTransport("COM5"))
-bridge.inject_imu(p.ImuInject(bias_accel_mg=(0, 0, 80), noise_accel_mg=30, seed=7))
-bridge.battery_sim(p.BattSim(use_host_rest=True, cells=4, rest_mv=16800, resistance_mohm=24))
-result = run_feed(bridge, build_feed(load_log("flight.bin"), max_seconds=60))
-bridge.clear_faults()
-bridge.close()
+try:
+    bridge.inject_imu(p.ImuInject(bias_accel_mg=(0, 0, 80), noise_accel_mg=30, seed=7))
+    bridge.battery_sim(p.BattSim(use_host_rest=True, cells=4, rest_mv=16800, resistance_mohm=24))
+    result = run_feed(bridge, build_feed(load_log("flight.bin"), max_seconds=60))
+finally:
+    try:
+        bridge.clear_faults()
+    finally:
+        bridge.close()
 ```
 
 ## Tests
