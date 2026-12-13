@@ -117,6 +117,14 @@ def _finite_float(text: str | float | int) -> float:
     return value
 
 
+def _log_file(card: dict, source: str) -> str:
+    log = card.get("log")
+    name = log.get("file") if isinstance(log, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise DiffError(f"{source}: invalid log.file")
+    return name
+
+
 def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
     """A scorecard from a scorecard JSON file or from a log (analyzed on the spot)."""
     path = Path(path)
@@ -149,6 +157,7 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
             valid = False
         if not valid:
             raise DiffError(f"{path.name}: invalid {section}.{field}")
+    _log_file(data, path.name)
     return data
 
 
@@ -236,6 +245,8 @@ def _side_summary(scorecard: dict) -> dict:
 
 def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
     """Build the diff card from two scorecards."""
+    _log_file(baseline, "baseline")
+    candidate_file = _log_file(candidate, "candidate")
     gates = gates or copy.deepcopy(DEFAULT_GATES)
     results = [evaluate_gate(name, gates[name], baseline, candidate) for name in GATE_INFO]
     groups = {}
@@ -246,7 +257,7 @@ def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
     failed = [r for r in results if r["status"] == FAIL]
     graded_count = sum(r["status"] != NA for r in results)
     if not graded_count:
-        raise DiffError(f"{candidate['log']['file']}: 0 graded gates")
+        raise DiffError(f"{candidate_file}: 0 graded gates")
     rows = []
     for label, unit, digits, path in COMPARED:
         base, cand = _value(baseline, path), _value(candidate, path)

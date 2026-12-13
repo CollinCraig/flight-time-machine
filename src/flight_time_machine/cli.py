@@ -274,6 +274,10 @@ def _path_key(path: Path) -> Path:
 
 def _batch_outputs(args):
     """Resolve all output names before writing, including aliases of later inputs."""
+    if args.json_out is None and args.html_out is None:
+        for _ in args.candidates:
+            yield [None, None]
+        return
     inputs = [Path(p) for p in [args.baseline, *args.candidates]]
     inputs.extend([p.with_suffix(".run.json") for p in inputs if p.name and p.suffix.lower() != ".json"])
     inputs.extend(Path(p) for p in (args.thresholds, args.gates) if p)
@@ -291,19 +295,25 @@ def _batch_outputs(args):
             if "{index}" not in pattern:
                 raise ValueError("batch output paths must include {index}")
             name = pattern.replace("{index}", str(index))
-            path = _batch_path(Path(name))
+            original = Path(name)
+            path = _batch_path(original)
             key = _path_key(path)
             folded = str(key).casefold()
-            parents = {str(p).casefold() for p in key.parents}
-            conflict = key in files or key in directories or any(p in files for p in key.parents)
+            required = set(key.parents)
+            if ".." in original.parts:
+                # Writers traverse even the components removed by resolve().
+                required.update(_path_key(p.resolve()) for p in original.parents)
+            parents = {str(p).casefold() for p in required}
+            conflict = key in files or key in directories or not required.isdisjoint(files)
             case_alias = folded in folded_files or folded in folded_dirs or not parents.isdisjoint(folded_files)
             if (conflict or path.is_dir() or any(p.is_file() for p in path.parents)
+                    or any(p.exists() and not p.is_dir() for p in original.parents)
                     or (case_alias and _case_insensitive(path))
                     or (path.exists() and any(p.exists() and p.samefile(path) for p in reserved))):
                 raise ValueError(f"batch output conflicts with an input or another output: {name}")
             reserved.add(path)
             files.add(key)
-            directories.update(key.parents)
+            directories.update(required)
             folded_files.add(folded)
             folded_dirs.update(parents)
             pair.append(name)

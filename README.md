@@ -105,7 +105,10 @@ verdict: FAIL  (2 of 6 gates failed: EKF failsafe or divergence events (candidat
 ```
 
 In this run, the failsafe and position-lost gates catch the GPS dropout; peak innovation ratio
-and altitude overshoot match the baseline to three decimal places.
+and altitude overshoot match the baseline to three decimal places. Default gates require zero EKF
+failsafes and at most 0.5 s without an absolute position, so an injected GPS dropout fails them
+even when recovery time passes; pass a custom `--gates` file when grading faults expected to trip
+a failsafe.
 
 ## Commands
 
@@ -204,7 +207,8 @@ Dark styling, responsive layout, no external scripts or stylesheets.
 
 `ftm replay` and `ftm inject` drive a headless ArduCopter SITL binary. Build one from the
 ArduPilot sources (`./waf configure --board sitl && ./waf copter`), then tell `ftm` where it is.
-The binary path is never stored in this repository:
+Tracked SITL logs and examples in this repository were produced with ArduCopter V4.8.0-dev; other
+versions are not verified in CI. The binary path is never stored in this repository:
 
 ```sh
 ftm replay --mission hover --out hover.bin --arducopter-bin /path/to/ardupilot/build/sitl/bin/arducopter
@@ -312,11 +316,11 @@ exists, a limit on how much worse than the baseline it may be (`max_increase`).
 
 `--gates FILE` overrides the defaults ([examples/gates/strict.yaml](examples/gates/strict.yaml)).
 A gate with no data on the candidate side is `NA`, not a pass; a candidate with zero gradable
-gates fails with exit `2` (even with `--report-only`), as do non-finite numbers in scorecard JSON
-or gate files and logs with no usable measurements. `--json-out` writes the card (schema
-`ftm.diff/1`); `--html-out` writes one offline page with the verdict, gate table, side-by-side
-metric table and overlaid charts of both flights. `--report-only` keeps exit status at `0` for
-pipelines that should not stop on a gate failure.
+gates fails with exit `2` (even with `--report-only`), as do unknown or invalid gate keys,
+non-object or non-finite JSON, and logs with no usable measurements. `--json-out` writes the card
+(schema `ftm.diff/1`); `--html-out` writes one offline page with the verdict, gate table,
+side-by-side metric table and overlaid charts of both flights. `--report-only` keeps exit status
+at `0` for pipelines that should not stop on a gate failure.
 
 To check a parameter file or firmware change under the same fault, fly that fault against both
 configurations and diff the two faulted logs:
@@ -341,7 +345,8 @@ ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin \
 
 Include `{index}` (the 1-based candidate number) in each requested output path; the example above
 writes `diff-1.json` and `diff-1.html` for the first candidate, then `diff-2.json` and
-`diff-2.html` for the second. Before running, output templates are checked for `{index}`, for
+`diff-2.html` for the second (and exits `1` here if `runs/gps_dropout.bin` fails gates; add
+`--report-only` to keep exit `0`). Before running, output templates are checked for `{index}`, for
 collisions with each other or with any input, adjacent `.run.json`, `--thresholds` or `--gates`
 file, and for directory or parent-file conflicts. Repeated candidates get separate results.
 
@@ -352,11 +357,10 @@ candidate stop with exit `2` before writing any reports. A later candidate error
 I/O failure (such as a permission error) stops with exit `2` and leaves earlier reports in place.
 
 Within one `ftm diff-batch` process, the baseline stays in memory and each candidate is read
-afresh. Before reusing the baseline, `ftm` compares pre-read and post-read snapshots of the
-baseline file bytes, adjacent `.run.json` (or its absence), `--thresholds` and `--gates`. A
-difference detected between comparisons reloads the baseline; a difference detected between the
-pre-read and post-read snapshots fails with exit `2`. Keep inputs stable during a run. Nothing is
-cached across separate commands.
+afresh. If the baseline, its adjacent `.run.json`, `--thresholds` or `--gates` change between
+candidates, `ftm` reloads the baseline. If the pre-read and post-read snapshots of those files
+differ during a comparison, `ftm` exits `2`. Keep inputs stable during a run. Nothing is cached
+across separate commands.
 
 ## HIL bridge
 
@@ -380,7 +384,8 @@ Wiring, packet format and bench bring-up safety checks are in
 
 ## What "deterministic" means here
 
-- The **analysis** is a pure function of its inputs: the same log and options give the same
+- The **analysis** is a pure function of its inputs: the same log, adjacent `.run.json` (if
+  present), options and referenced files (`--thresholds`, `--companion-jsonl`) give the same
   scorecard, byte for byte.
 - The **replay inputs** are deterministic: the same plan, scheduled fault timestamps on the
   autopilot clock, and seeded link impairment every time (actual command delivery still depends on
@@ -408,9 +413,9 @@ Wiring, packet format and bench bring-up safety checks are in
   resampled every 2 seconds, which follows the path, not the pilot's stick inputs.
 - Default scorecard thresholds and regression gates are heuristic starting points for a small
   multirotor; override them with `--thresholds` and `--gates` for your airframe.
-- Today the HIL bridge talks only to the PC over USB serial (no autopilot is connected), its C99
-  logic is tested on a PC against the Python mock, and the firmware has not yet run on a physical
-  board.
+- The HIL bridge is designed as a PC-only USB serial target (no autopilot interface is
+  implemented), its C99 logic is tested on a PC against the Python mock, and the firmware has not
+  yet run on a physical board.
 - The PX4 test log is synthetic, written by `flight_time_machine.ingest.ulog_writer` with known
   ground truth, so the PX4 path is checked against exact values and against `pyulog`, not against
   a real PX4 flight.

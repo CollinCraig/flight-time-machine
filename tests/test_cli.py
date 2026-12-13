@@ -279,6 +279,66 @@ def test_malformed_json_names_the_file(capsys, tmp_path, sitl_analysis):
     assert code == 2 and "broken.json" in err and out.count("verdict: PASS") == 1
 
 
+def test_preflight_original_parents(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = write_json(sitl_analysis.scorecard, tmp_path / "base.json")
+    (tmp_path / "file-1").mkdir()
+    regular = tmp_path / "file-2"
+    regular.write_bytes(b"regular")
+    reports = [tmp_path / f"report-{i}.json" for i in (1, 2)]
+    for report in reports:
+        report.write_bytes(b"previous")
+    pattern = tmp_path / "file-{index}" / ".." / "report-{index}.json"
+    args = ["diff-batch", str(base), str(base), str(base), "--json-out", str(pattern)]
+    code, out, err = run(capsys, *args)
+    assert [p.read_bytes() for p in reports] == [b"previous", b"previous"]
+    assert regular.read_bytes() == b"regular"
+    assert code == 2 and not out and "conflicts" in err
+    assert run(capsys, *args[:-1], str(pattern).replace("file-{index}", "file-1"))[0] == 0
+    assert all(json.loads(p.read_bytes())["verdict"] == "PASS" for p in reports)
+
+
+def test_preflight_planned_parent(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = write_json(sitl_analysis.scorecard, tmp_path / "base.json")
+    output = tmp_path / "file-{index}"
+    nested = output / ".." / "report-{index}.html"
+    code, out, err = run(capsys, "diff-batch", str(base), str(base),
+                         "--json-out", str(output), "--html-out", str(nested))
+    assert not (tmp_path / "file-1").exists()
+    assert code == 2 and not out and "conflicts" in err
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows extended paths")
+def test_extended_inputs_without_outputs(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine.scorecard import write_json
+    base = write_json(sitl_analysis.scorecard, tmp_path / "base-1.json")
+    original = base.read_bytes()
+    extended = "\\\\?\\" + str(base.resolve())
+    for pair in ((extended, str(base)), (str(base), extended)):
+        assert run(capsys, "diff-batch", *pair) == run(capsys, "diff", *pair)
+        code, out, err = run(capsys, "diff-batch", *pair, "--json-out", str(tmp_path / "base-{index}.json"))
+        assert code == 2 and not out and "conflicts" in err
+        assert base.read_bytes() == original
+
+
+def test_missing_log_metadata(capsys, tmp_path, sitl_analysis):
+    from flight_time_machine import diff
+    from flight_time_machine.scorecard import write_json
+    base = write_json(sitl_analysis.scorecard, tmp_path / "base.json")
+    bad = tmp_path / "bad.json"
+    for fields in ({}, {"log": {}}, {"log": None}, {"log": {"file": 1}}, {"log": {"file": ""}}):
+        card = {"schema": "ftm.scorecard/1", "metrics": {"battery": {}}, **fields}
+        bad.write_text(json.dumps(card), encoding="utf-8")
+        with pytest.raises(diff.DiffError, match=r"bad\.json: invalid log\.file"):
+            diff.load_side(bad)
+        with pytest.raises(diff.DiffError, match=r"log\.file"):
+            diff.compare(sitl_analysis.scorecard, card)
+        for cmd in ("diff", "diff-batch"):
+            code, out, err = run(capsys, cmd, str(base), str(bad), "--report-only")
+            assert code == 2 and not out and "bad.json: invalid log.file" in err
+
+
 def test_oversized_gate_integer(capsys, tmp_path, sitl_analysis):
     from flight_time_machine import diff
     card = json.loads(json.dumps(sitl_analysis.scorecard))

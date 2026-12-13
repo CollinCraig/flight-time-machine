@@ -2,12 +2,12 @@
 
 Firmware and host tooling for an Arduino UNO R4 WiFi serial fault-injection target (HIL
 groundwork) for [Flight Time-Machine](../README.md). The firmware has **not** yet run on a
-physical board, and today the board talks only to the PC over USB serial with no autopilot
-connected. When running on a board or mock, the PC streams recorded flight samples and commands
-faults over a CRC-protected binary serial protocol; incoming replay samples replace the local
-LSM6DSOX readings (falling back to the local sensor after 500 ms without samples), any active IMU
-fault injection is applied on top, and the resulting state is reported back to the PC. No flight
-controller interface is implemented in this repository.
+physical board, and no flight controller interface is implemented in this repository: the sketch
+is designed to talk only to the PC over USB serial. When running on a board or mock, the PC
+streams recorded flight samples and commands faults over a CRC-protected binary serial protocol;
+incoming replay samples replace the local LSM6DSOX readings (falling back to the local sensor
+after 500 ms without samples), any active IMU fault injection is applied on top, and the
+resulting state is reported back to the PC.
 
 | Part | Where |
 | --- | --- |
@@ -29,7 +29,8 @@ checks below before trusting it on a bench.
   LSM6DSOX readings. When they stop for 500 ms it falls back to the real sensor.
 - **IMU bias, noise and clip injection.** `IMU_INJECT` adds a constant bias per axis, uniform
   noise from a seeded xorshift32 generator, and a saturation level. Clipped samples are counted.
-  The same seed always gives the same noise, on the board and in the mock.
+  The same seed gives identical noise in the host-compiled C99 core and the Python mock (the
+  sketch uses the same C99 core).
 - **GPS fault trigger.** `GPS_FAULT` starts a dropout or a glitch (with a north and east offset),
   for a set time or until cleared. The board announces the start and the end with `FAULT_EVENT`.
   Set `PIN_GPS_FAULT_OUT` in the sketch to drive a spare pin high during the fault, for example
@@ -142,7 +143,9 @@ The bridge injects faults on purpose, so the ways out are simple and local to th
 1. **SIM STOP latches.** One press on SW1 (or a contact closure on J6) drops every injection in
    the same pass of the main loop, turns the red LED on and makes the board refuse `IMU_INJECT`,
    `GPS_FAULT` and `BATT_SIM` with `DENIED`. Only `CLEAR_FAULTS`, sent with the button released,
-   unlatches it. A press shorter than a loop pass is still caught by the interrupt.
+   unlatches it. A press shorter than a loop pass is still caught by the interrupt. Note that
+   `ftm hil feed` sends `CLEAR_FAULTS` when a feed finishes, so the latch clears once the button
+   is released and the feed exits.
 2. **Host watchdog.** If no valid frame arrives for 1500 ms (host stops sending, PC asleep, or
    program crashed) the board drops every injection and the replay source and blinks the red LED.
    It reports again as soon as the host is back. `ftm hil` sends a heartbeat every 500 ms.
@@ -158,10 +161,11 @@ checklist has not yet been executed on hardware. Work through it once per board 
 first step that does not behave as written.
 
 1. **Shield or breadboard first, no firmware.** With the servo and IMU unplugged (and `JP1` shunt
-   removed on the external Rev 1.1 shield), verify +5 V and GND are not shorted, pin D2 is pulled
-   high when released and low when pressed, and A0 sweeps from 0 V to 5 V. On the external shield
-   (schematic not in this repo), also check `V_SERVO` isolation from +5 V and the shield's pressed
-   resistance on pin D2 (~330 ohm; a direct breadboard switch reads ~0 ohm).
+   removed on the external Rev 1.1 shield), verify +5 V and GND are not shorted and A0 sweeps from
+   0 V to 5 V. On a breadboard with a direct button to GND, verify the button shorts pin D2 to GND
+   only when pressed (pin D2 has no external pull-up on a bare breadboard and pulls high only once
+   the sketch enables `INPUT_PULLUP`). On the external Rev 1.1 shield, also check `V_SERVO`
+   isolation from +5 V, pin D2 pulled high when released, and ~330 ohm to GND when pressed.
 2. **Install prerequisites and build without uploading.** `Wire.h` comes from the
    `arduino:renesas_uno` core, and `Servo.h` comes from the Arduino `Servo` library (no Adafruit
    IMU library is required):
