@@ -239,6 +239,16 @@ def cmd_diff(args) -> int:
     return _diff(args, args.baseline, args.candidate)
 
 
+def _case_insensitive(path: Path) -> bool:
+    import tempfile
+
+    directory = next(parent for parent in path.parents if parent.is_dir())
+    # Only probe when two distinct spellings would collide under case folding.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix="ftm-") as probe:
+        alias = directory / Path(probe.name).name.upper()
+        return alias.exists() and alias.samefile(probe.name)
+
+
 def _batch_outputs(args):
     """Resolve all output names before writing, including aliases of later inputs."""
     inputs = [Path(p) for p in [args.baseline, *args.candidates]]
@@ -246,6 +256,8 @@ def _batch_outputs(args):
     inputs.extend(Path(p) for p in (args.thresholds, args.gates) if p)
     reserved = {p.resolve() for p in inputs}
     directories = {parent for path in reserved for parent in path.parents}
+    folded_files = {str(p).casefold() for p in reserved}
+    folded_dirs = {str(p).casefold() for p in directories}
     for index in range(1, len(args.candidates) + 1):
         pair = []
         for pattern in (args.json_out, args.html_out):
@@ -256,12 +268,18 @@ def _batch_outputs(args):
                 raise ValueError("batch output paths must include {index}")
             name = pattern.replace("{index}", str(index))
             path = Path(name).resolve()
+            key = str(path).casefold()
+            parents = {str(p).casefold() for p in path.parents}
             if (path in reserved or path in directories or path.is_dir()
                     or any(parent in reserved or parent.is_file() for parent in path.parents)
+                    or ((key in folded_files or key in folded_dirs or parents & folded_files)
+                        and _case_insensitive(path))
                     or (path.exists() and any(p.exists() and p.samefile(path) for p in reserved))):
                 raise ValueError(f"batch output conflicts with an input or another output: {name}")
             reserved.add(path)
             directories.update(path.parents)
+            folded_files.add(key)
+            folded_dirs.update(parents)
             pair.append(name)
         yield pair
 

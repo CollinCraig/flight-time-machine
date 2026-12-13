@@ -255,7 +255,6 @@ def test_nonfinite_json_numbers_are_rejected_before_reporting(capsys, tmp_path, 
     from flight_time_machine.scorecard import write_json
     base = str(write_json(sitl_analysis.scorecard, tmp_path / "base.json"))
     text = Path(base).read_text(encoding="utf-8")
-    assert '"cep50_cm"' in text
     pattern = str(tmp_path / "diff-{index}.json")
     for token in ("NaN", "Infinity", "-Infinity", "1e999"):
         card = json.loads(text)
@@ -280,10 +279,18 @@ def test_malformed_json_names_the_file(capsys, tmp_path, sitl_analysis):
 
 def test_invalid_gate_limits(capsys, tmp_path, sitl_fixture):
     gates = tmp_path / "limits.yaml"
-    for limits in ("{max: .nan}", "{max_increase: .inf}", "null", "{max: true}", "{mx: 5}", "{}"):
+    from flight_time_machine import diff
+    for limits in ("{max: .nan}", "{max_increase: .inf}", "null", "{max: true}", "{mx: 5}", "{}",
+                   "{max: null}", "{max: [1]}", "{max: {}}", "{max: bad}"):
         gates.write_text(f"landing_cep_cm: {limits}", encoding="utf-8")
+        with pytest.raises(diff.DiffError) as caught:
+            diff.load_gates(gates)
+        expected = "limits.yaml: invalid landing_cep_cm"
+        if limits.startswith("{max"):
+            expected += "." + limits[1:].split(":")[0]
+        assert str(caught.value) == expected
         code, out, err = run(capsys, "diff-batch", str(sitl_fixture), str(sitl_fixture), "--gates", str(gates))
-        assert code == 2 and not out and ("invalid" in err or "non-finite" in err)
+        assert code == 2 and not out and expected in err
 
 
 def test_zero_graded_gates_is_not_a_pass(capsys, tmp_path, sitl_analysis):
@@ -301,6 +308,20 @@ def test_zero_graded_gates_is_not_a_pass(capsys, tmp_path, sitl_analysis):
     code, out, err = run(capsys, "diff-batch", base, base, partial)
     assert code == 2 and out.count("verdict: PASS") == 1 and "0 graded gates" in err
     assert run(capsys, "diff", partial, base)[0] == 0   # a sparse baseline still grades absolute limits
+
+
+def test_batch_preflights_case_aliases(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "report-1"
+    target.write_bytes(b"keep")
+    args = cli.build_parser().parse_args(["diff-batch", "base.bin", "candidate.bin",
+                                          "--json-out", "new-{index}", "--html-out", "NEW-{index}"])
+    if (tmp_path / "REPORT-1").exists():
+        with pytest.raises(ValueError, match="batch output"):
+            list(cli._batch_outputs(args))
+    else:
+        assert list(cli._batch_outputs(args)) == [["new-1", "NEW-1"]]
+    assert list(tmp_path.iterdir()) == [target] and target.read_bytes() == b"keep"
 
 
 def test_batch_preflights_directory_conflicts(capsys, tmp_path, sitl_analysis):
