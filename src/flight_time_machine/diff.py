@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 from dataclasses import astuple
 import json
+import math
 from pathlib import Path
 
 import yaml
@@ -108,10 +109,23 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
         raise DiffError(f"file not found: {path.name}")
     if path.suffix.lower() == ".json":
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("schema") != SCORECARD_SCHEMA:
+        if not isinstance(data, dict) or data.get("schema") != SCORECARD_SCHEMA:
             raise DiffError(f"{path.name} is not a scorecard (expected schema {SCORECARD_SCHEMA})")
-        return data
-    return analyze_file(path, options).scorecard
+    else:
+        data = analyze_file(path, options).scorecard
+    metrics = data.get("metrics")
+    if not isinstance(metrics, dict) or not metrics or not all(isinstance(m, dict) for m in metrics.values()):
+        raise DiffError(f"{path.name}: invalid metrics")
+    if data.get("status") == NA and not any(
+        group.get("available") for name, group in metrics.items() if name != "fault_recovery"
+    ):
+        raise DiffError(f"{path.name}: status=NA, available subsystems=0")
+    for _, _, _, (section, field) in GATE_INFO.values():
+        value = metrics.get(section, {}).get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not math.isfinite(value)):
+            raise DiffError(f"{path.name}: invalid {section}.{field}")
+    return data
 
 
 def _batch_key(baseline: Path, options: AnalyzeOptions, gates_path):

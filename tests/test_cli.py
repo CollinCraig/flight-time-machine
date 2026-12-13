@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from importlib.metadata import version
 from pathlib import Path
 import subprocess
 import sys
@@ -23,12 +24,13 @@ def test_help_lists_every_command(capsys):
         cli.main(["--help"])
     assert stop.value.code == 0
     out = capsys.readouterr().out
-    for command in ("analyze", "replay", "inject", "diff", "plan", "trim", "profiles", "hil"):
+    for command in ("analyze", "replay", "inject", "diff", "diff-batch", "plan", "trim", "profiles", "hil"):
         assert command in out
     assert "FTM_ARDUCOPTER_BIN" in out and "--arducopter-bin" in out
 
 
 def test_version_and_module_entry_point():
+    assert version("flight-time-machine") == __version__
     done = subprocess.run([sys.executable, "-m", "flight_time_machine.cli", "--version"], capture_output=True,
                           text=True, timeout=120)
     assert done.returncode == 0 and done.stdout.strip() == f"flight-time-machine {__version__}"
@@ -141,6 +143,25 @@ def test_batch_matches_separate_diffs(capsys, sitl_fixture, sitl_analysis, tmp_p
     assert all(Path(name).read_bytes() == data for name, data in reports.items())
     assert run(capsys, "diff-batch", base, candidate, "--report-only")[0] == 0
     assert len(loads) == 4  # a new command starts fresh
+
+
+def test_invalid_baselines_stop_before_first_candidate(capsys, tmp_path, sitl_analysis):
+    bad_log = tmp_path / "bad.bin"
+    bad_log.write_bytes(b"garbage")
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_bytes(b"[]")
+    card = json.loads(json.dumps(sitl_analysis.scorecard))
+    card["metrics"]["landing"]["cep50_cm"] = float("nan")
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text(json.dumps(card), encoding="utf-8")
+    pattern = str(tmp_path / "diff-{index}.json")
+    for base, extra in ((bad_log, []), (bad_log, ["--fault-window", "2", "4"]),
+                        (bad_json, []), (invalid, []), (tmp_path / "missing.bin", [])):
+        args = [str(base), "unread.bin", "--report-only", *extra]
+        single = run(capsys, "diff", *args)
+        assert single[0] == 2 and not single[1] and base.name in single[2]
+        assert run(capsys, "diff-batch", *args, "--json-out", pattern) == single
+        assert not (tmp_path / "diff-1.json").exists()
 
 
 def test_batch_errors_keep_earlier_reports(capsys, tmp_path, sitl_analysis):
