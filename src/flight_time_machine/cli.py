@@ -51,7 +51,8 @@ def _add_sitl_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--wsl-distro", metavar="NAME", help="WSL distribution (or set FTM_WSL_DISTRO)")
     group.add_argument("--sitl-defaults", metavar="FILE",
                        help="vehicle defaults file for the simulator (or set FTM_SITL_DEFAULTS); "
-                            "default: copter.parm next to the ArduPilot tree, else built-in values")
+                            "default: Tools/autotest/default_params/copter.parm in the ArduPilot source tree, "
+                            "else built-in values")
     group.add_argument("--speedup", type=float, default=5.0, help="simulation speed multiplier (default: 5)")
     group.add_argument("--console-log", metavar="FILE", help="keep the simulator console output in this file")
     group.add_argument("--keep-workdir", action="store_true", help="do not delete the simulator's temporary directory")
@@ -438,8 +439,8 @@ def cmd_hil_monitor(args) -> int:
 # ---- parser -----------------------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ftm", description="Flight Time-Machine: post-flight health scorecards, repeatable SITL replay "
-                                "with fault injection, regression diff cards, and a HIL serial bridge.",
+        prog="ftm", description="Flight Time-Machine: post-flight health scorecards, repeatable ArduCopter SITL replay "
+                                "with fault injection, regression diff cards, and an UNO R4 serial fault-injection target.",
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"flight-time-machine {__version__}")
     parser.add_argument("--debug", action="store_true", help="show a full traceback when a command fails")
