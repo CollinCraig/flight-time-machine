@@ -169,21 +169,87 @@ def _run_options(args):
         console_log=Path(args.console_log) if args.console_log else None, keep_workdir=args.keep_workdir)
 
 
+# ---- outputs never replace inputs --------------------------------------------------------------------
+def _same_file(a: Path, b: Path) -> bool:
+    """True when two names reach one file: the same path, another spelling of it, or a link to it."""
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        return True     # it cannot be shown that they differ, so nothing is written
+    def key(path: Path) -> str:
+        try:
+            path = path.resolve()
+        except OSError:
+            path = Path(os.path.abspath(path))
+        return os.path.normcase(unicodedata.normalize("NFC", str(path)))
+    return key(a) == key(b)
+
+
+def _guard_outputs(inputs: dict, outputs: dict) -> None:
+    """Refuse to run when an output file is an input, or two outputs are one file.
+
+    Both arguments map an option name to a path or None. Every writer here replaces its file,
+    so ``ftm analyze flight.bin --json-out flight.bin`` used to end with exit 0 and a flight log
+    that held a scorecard. A log's run record (``NAME.run.json``) is read with the log, so it is
+    protected like the log. This runs before any analysis, simulation or write.
+    """
+    sources = {}
+    for name, value in inputs.items():
+        if not value:
+            continue
+        path = Path(value)
+        sources[name] = path
+        if path.name and path.suffix.lower() not in (".json", ".yaml", ".yml", ".jsonl"):
+            sources[f"the run record of {name}"] = path.with_suffix(".run.json")
+    targets = {name: Path(value) for name, value in outputs.items() if value}
+    for name, target in targets.items():
+        if target.is_dir():
+            raise ValueError(f"{name}: {target} is a directory, give a file name")
+        for source_name, source in sources.items():
+            if _same_file(target, source):
+                raise ValueError(f"{name} would overwrite {source_name} ({source}): choose another output file")
+    names = list(targets)
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            if _same_file(targets[first], targets[second]):
+                raise ValueError(f"{first} and {second} name the same file ({targets[first]}): give two files")
+
+
+def _mission_file(args):
+    """``--mission`` when it names a plan file. A preset name is not a file and cannot be overwritten."""
+    mission = getattr(args, "mission", None)
+    return mission if mission and Path(mission).is_file() else None
+
+
+def _analysis_inputs(args) -> dict:
+    return {"--thresholds": getattr(args, "thresholds", None), "--gates": getattr(args, "gates", None),
+            "--companion-jsonl": getattr(args, "companion_jsonl", None)}
+
+
+def _flight_outputs(args, out) -> dict:
+    """Everything one simulated flight writes: the log, its run record and the console log."""
+    from .replay.runner import run_record_path
+    return {"the flight log": out, "the run record": run_record_path(Path(out)) if out else None,
+            "--console-log": getattr(args, "console_log", None), "--save-plan": getattr(args, "save_plan", None)}
+
+
 # ---- analyze ----------------------------------------------------------------------------------------
 def _print_scorecard(scorecard: dict) -> None:
+    from .report.page import fnum   # a metric that came out as NaN is null here: print "n/a", do not raise
     log = scorecard["log"]
     size = f"{log['bytes'] / 1e6:.2f} MB" if log.get("bytes") else "unknown size"
-    say(f"{log['file']}: {log['autopilot']} log, {size}, {log['duration_s']:.1f} s"
+    say(f"{log['file']}: {log['autopilot']} log, {size}, {fnum(log['duration_s'], '.1f')} s"
         + (f", {log['firmware']}" if log.get("firmware") else ""))
     flight = scorecard.get("flight")
     if flight:
-        say(f"flight: armed {flight['t_arm']:.1f} s, airborne {flight['air_time_s']:.1f} s, "
-            f"max altitude {flight['max_alt_m']:.1f} m")
+        say(f"flight: armed {fnum(flight['t_arm'], '.1f')} s, airborne {fnum(flight['air_time_s'], '.1f')} s, "
+            f"max altitude {fnum(flight['max_alt_m'], '.1f')} m")
     else:
         say("flight: no flight found in this log")
     if scorecard.get("fault_window"):
         start, end = scorecard["fault_window"]
-        say(f"fault window: {start:.1f} s to {end:.1f} s")
+        say(f"fault window: {fnum(start, '.1f')} s to {fnum(end, '.1f')} s")
     say()
     for sub in scorecard["subsystems"].values():
         score = "  n/a" if sub["score"] is None else f"{sub['score']:5.1f}"
@@ -200,6 +266,8 @@ def _print_scorecard(scorecard: dict) -> None:
 def cmd_analyze(args) -> int:
     from .report import flight as flight_report
     from .scorecard import analyze_file, write_json
+    _guard_outputs({"the log": args.log, **_analysis_inputs(args)},
+                   {"--json-out": args.json_out, "--html-out": args.html_out})
     analysis = analyze_file(args.log, _analyze_options(args))
     scorecard = analysis.scorecard
     _print_scorecard(scorecard)
@@ -263,6 +331,8 @@ def _fly(args, plan, fault, out: Path) -> dict:
 
 def _diff(args, baseline: str, candidate: str) -> int:
     from . import diff
+    _guard_outputs({"the baseline": baseline, "the candidate": candidate, **_analysis_inputs(args)},
+                   {"--json-out": args.json_out, "--html-out": args.html_out})
     options = _analyze_options(args)
     gates = diff.load_gates(args.gates)
     card = diff.compare(diff.load_side(baseline, options), diff.load_side(candidate, options), gates,
@@ -324,6 +394,9 @@ def cmd_replay(args) -> int:
         if args.refly or not candidate.is_file():
             if candidate.suffix.lower() == ".json":
                 raise ValueError("the candidate must be a log file name when it has to be flown")
+            _guard_outputs({"the baseline": args.baseline, **_analysis_inputs(args)},
+                           {**_flight_outputs(args, candidate), "--json-out": args.json_out,
+                            "--html-out": args.html_out})
             args.log, args.mission = args.baseline, None
             say(f"candidate {candidate.name} "
                 f"{'is flown again' if candidate.is_file() else 'does not exist yet'}: replaying the baseline timeline")
@@ -336,6 +409,7 @@ def cmd_replay(args) -> int:
         raise ValueError("give exactly one of --log (replay a recorded flight) or --mission (a preset or plan file)")
     if not args.out:
         raise ValueError("--out is required: the file the replayed flight log is written to")
+    _guard_outputs({"--log": args.log, "--mission": _mission_file(args)}, _flight_outputs(args, args.out))
     _fly(args, _plan_for(args), _fault_for(args, args.fault), Path(args.out))
     return EXIT_OK
 
@@ -343,6 +417,8 @@ def cmd_replay(args) -> int:
 def cmd_inject(args) -> int:
     if bool(args.log) == bool(args.mission):
         raise ValueError("give exactly one of --log (replay a recorded flight) or --mission (a preset or plan file)")
+    _guard_outputs({"--log": args.log, "--mission": _mission_file(args), **_analysis_inputs(args)},
+                   {**_flight_outputs(args, args.out), "--json-out": args.json_out, "--html-out": args.html_out})
     _fly(args, _plan_for(args), _fault_for(args, args.profile), Path(args.out))
     if args.log and (args.json_out or args.html_out):
         say()
@@ -452,6 +528,7 @@ def cmd_diff_batch(args) -> int:
 def cmd_plan(args) -> int:
     from .ingest import load_log
     from .replay.mission import plan_from_log
+    _guard_outputs({"the log": args.log}, {"--out": args.out})
     plan = plan_from_log(load_log(args.log))
     _RUN.data["plan"] = plan.as_dict()
     if args.out:
@@ -464,6 +541,7 @@ def cmd_plan(args) -> int:
 
 def cmd_trim(args) -> int:
     from .ingest import ardupilot
+    _guard_outputs({"the log": args.log}, {"--out": args.out})
     result = ardupilot.trim(args.log, args.out)
     biggest = ", ".join(f"{name} {size / 1e6:.2f} MB" for name, size in list(result["dropped"].items())[:4])
     say(f"{args.out}: {result['bytes_out']:,} bytes (from {result['bytes_in']:,}); "
@@ -536,6 +614,7 @@ def cmd_hil_selftest(args) -> int:
 def cmd_hil_feed(args) -> int:
     from .hil import build_feed, protocol, run_feed
     from .ingest import load_log
+    _guard_outputs({"the log": args.log}, {"--json-out": args.json_out})
     plan = build_feed(load_log(args.log), rate_hz=args.rate, max_seconds=args.max_seconds,
                       gps_fault=not args.no_gps_fault,
                       fault_window=tuple(args.fault_window) if args.fault_window else None)

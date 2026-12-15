@@ -18,6 +18,8 @@ SERIES_COLORS = ("#338ced", "#e76624", "#00a888", "#d28e05")
 SERIES_DASHES = ("", "7 4", "2 4", "10 4 2 4")
 STATUS_COLORS = {"PASS": "#0aac23", "WARN": "#fbb315", "FAIL": "#dc3c3d", "NA": "#9c9c9c"}
 MAX_POINTS = 480
+# An axis never needs more ticks than this. It also bounds the tick loop for every input.
+MAX_TICKS = 64
 
 
 @dataclass
@@ -30,21 +32,44 @@ class Series:
 
 
 def nice_ticks(lo: float, hi: float, target: int = 5) -> list[float]:
-    """Round tick values that cover [lo, hi]."""
+    """Round tick values that cover [lo, hi].
+
+    The inputs can come from a scorecard file, so every range must end: a range too narrow or
+    too wide for round steps gets its two ends as ticks. An earlier version stepped with
+    ``value += step`` until it passed ``hi``. For two adjacent doubles (1e17 and the next one)
+    the step is smaller than the spacing of doubles there, the value never moved, and the loop
+    filled memory until the process died.
+    """
+    try:
+        lo, hi = float(lo), float(hi)
+    except (TypeError, ValueError, OverflowError):
+        return [0.0, 1.0]
     if not math.isfinite(lo) or not math.isfinite(hi):
         return [0.0, 1.0]
     if hi <= lo:
         hi = lo + (abs(lo) if lo else 1.0)
     raw = (hi - lo) / max(target, 1)
+    if not math.isfinite(raw) or raw <= 0.0:
+        return [lo, hi]
     power = 10.0 ** math.floor(math.log10(raw))
-    step = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw)
+    step = next((m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw), 0.0)
+    # A step that cannot move the ends of the range cannot make ticks either.
+    if not math.isfinite(step) or step <= 0.0 or lo + step == lo or hi + step == hi:
+        return [lo, hi]
     first = math.ceil(lo / step - 1e-9) * step
     ticks = []
     value = first
-    while value <= hi + step * 1e-9:
+    for _ in range(MAX_TICKS):
+        if not value <= hi + step * 1e-9:
+            break
         ticks.append(0.0 if abs(value) < step * 1e-9 else round(value, 10))
         value += step
-    return ticks
+    return ticks or [lo, hi]
+
+
+def _is_real(value) -> bool:
+    """True for a finite number. Chart inputs can be null where a metric was NaN."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def fmt(value: float) -> str:
@@ -85,17 +110,41 @@ def decimate(x: np.ndarray, y: np.ndarray, max_points: int = MAX_POINTS) -> tupl
     return x[keep], y[keep]
 
 
+def _usable(lo: float, hi: float) -> tuple[float, float]:
+    """An axis range with ``lo < hi``, whatever the data was.
+
+    A flat series, a series near 1e17 (where adding 0.5 changes nothing) and a non-finite end
+    all used to reach the scale functions as a zero or undefined span.
+    """
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        return 0.0, 1.0
+    if lo > hi:
+        lo, hi = hi, lo
+    if hi - lo < 1e-12:
+        lo, hi = lo - 0.5, hi + 0.5
+    if not lo < hi:
+        # Half a unit vanished next to a large value: open the range in proportion to it.
+        half = max(abs(lo), abs(hi), 1.0) * 1e-6
+        lo, hi = lo - half, hi + half
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        return 0.0, 1.0
+    return lo, hi
+
+
 def _range(values: list[np.ndarray], pad: float = 0.06, include: tuple = ()) -> tuple[float, float]:
     finite = [v[np.isfinite(v)] for v in values if len(v)]
     finite = [v for v in finite if len(v)]
     lo = min((float(v.min()) for v in finite), default=0.0)
     hi = max((float(v.max()) for v in finite), default=1.0)
     for extra in include:
-        lo, hi = min(lo, extra), max(hi, extra)
-    if hi - lo < 1e-12:
-        lo, hi = lo - 0.5, hi + 0.5
+        if extra is not None and math.isfinite(extra):
+            lo, hi = min(lo, extra), max(hi, extra)
+    lo, hi = _usable(lo, hi)
     span = hi - lo
-    return lo - pad * span, hi + pad * span
+    if not math.isfinite(span):
+        # The two ends are too far apart to pad (their difference overflows).
+        return lo, hi
+    return _usable(lo - pad * span, hi + pad * span)
 
 
 class Plot:
@@ -105,16 +154,18 @@ class Plot:
                  top=12, bottom=40):
         self.w, self.h = width, height
         self.l, self.r, self.t, self.b = left, width - right, top, height - bottom
-        self.x0, self.x1 = x_range
-        self.y0, self.y1 = y_range
+        self.x0, self.x1 = _usable(float(x_range[0]), float(x_range[1]))
+        self.y0, self.y1 = _usable(float(y_range[0]), float(y_range[1]))
         self.x_label, self.y_label = x_label, y_label
         self.parts: list[str] = []
 
+    # The scales halve every term first. That is exact, so ordinary ranges give the same pixels
+    # as a plain subtraction, and a range as wide as the doubles themselves does not overflow.
     def px(self, x) -> float:
-        return self.l + (x - self.x0) / (self.x1 - self.x0) * (self.r - self.l)
+        return self.l + (x * 0.5 - self.x0 * 0.5) / (self.x1 * 0.5 - self.x0 * 0.5) * (self.r - self.l)
 
     def py(self, y) -> float:
-        return self.b - (y - self.y0) / (self.y1 - self.y0) * (self.b - self.t)
+        return self.b - (y * 0.5 - self.y0 * 0.5) / (self.y1 * 0.5 - self.y0 * 0.5) * (self.b - self.t)
 
     def frame(self) -> None:
         p = self.parts
@@ -265,6 +316,8 @@ def landing_scatter(points: list[dict], *, warn_cm: float, fail_cm: float, label
 
     Each point is {"north_m", "east_m", "name"}. East is to the right, north is up.
     """
+    points = [p for p in points if _is_real(p.get("north_m")) and _is_real(p.get("east_m"))]
+    warn_cm, fail_cm = (v if _is_real(v) else 0.0 for v in (warn_cm, fail_cm))
     if not points:
         return '<p class="empty">No touchdown position in the log.</p>'
     reach = max([abs(p["north_m"]) for p in points] + [abs(p["east_m"]) for p in points]) * 100.0

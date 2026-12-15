@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import html
+import math
+import numbers
 
 from .svg import status_icon
 
@@ -129,10 +131,39 @@ def badge(status: str) -> str:
     return f'<span class="badge {esc(status)}">{status_icon(status)}{esc(label)}</span>'
 
 
+def _real(value) -> float | None:
+    """``value`` as a finite float, or None. A scorecard holds null where a metric was NaN."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def fnum(value, spec: str = ".2f") -> str:
+    """``format(value, spec)`` for a real number and "n/a" for a missing one.
+
+    Report text is built from scorecard values, and any of them can be null: a metric that came
+    out as NaN is stored as null. Formatting null with a number format raises, which used to
+    lose the whole report.
+    """
+    return "n/a" if _real(value) is None else format(value, spec)
+
+
+def scaled(value, factor: float):
+    """``value * factor``, or None when the value is missing."""
+    number = _real(value)
+    return None if number is None else number * factor
+
+
 def num(value, digits: int = 2, unit: str = "") -> str:
     if value is None:
         return "n/a"
     if isinstance(value, (int, float)):
+        if not isinstance(value, bool) and _real(value) is None:
+            return "n/a"
         text = f"{value:.{digits}f}"
         return f"{text} {unit}".strip()
     return esc(value)

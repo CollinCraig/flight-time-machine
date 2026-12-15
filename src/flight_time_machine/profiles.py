@@ -125,6 +125,10 @@ DEFAULT_THRESHOLDS: dict[str, dict[str, dict[str, float]]] = {
     },
 }
 LOWER_IS_WORSE = {"min_cell_v"}
+# The battery limits come from the battery profile (BatteryProfile.thresholds), so the table above
+# has no names for them. These are the names an override file may use.
+BATTERY_METRICS = ("pack_ir_mohm", "sag_v", "min_cell_v", "usage_pct")
+LEVELS = ("warn", "fail")
 
 
 def load_thresholds(path: str | Path | None) -> dict:
@@ -137,10 +141,34 @@ def load_thresholds(path: str | Path | None) -> dict:
     data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
     if not isinstance(data, dict):
         raise ValueError(f"thresholds file {path.name} must hold one mapping")
+    # A name this tool does not know was ignored before, so a misspelled override left the
+    # looser default in force and the flight could pass a limit its owner believed was stricter.
+    # Every name and every value is checked, and the file is refused as a whole.
     for subsystem, metrics in data.items():
+        if subsystem not in DEFAULT_THRESHOLDS:
+            raise ValueError(f"thresholds file {path.name}: unknown subsystem {subsystem!r}, choose from "
+                             f"{', '.join(DEFAULT_THRESHOLDS)}")
         if not isinstance(metrics, dict):
             raise ValueError(f"thresholds for {subsystem!r} must be a mapping")
+        known = BATTERY_METRICS if subsystem == "battery" else tuple(DEFAULT_THRESHOLDS[subsystem])
         for metric, levels in metrics.items():
-            slot = thresholds.setdefault(subsystem, {}).setdefault(metric, {})
-            slot.update({k: float(v) for k, v in levels.items() if k in ("warn", "fail")})
+            if metric not in known:
+                raise ValueError(f"thresholds file {path.name}: unknown {subsystem} metric {metric!r}, choose from "
+                                 f"{', '.join(known)}")
+            if not isinstance(levels, dict) or not levels:
+                raise ValueError(f"thresholds for {subsystem}.{metric} must be a mapping with warn and/or fail")
+            slot = thresholds[subsystem].setdefault(metric, {})
+            for level, value in levels.items():
+                if level not in LEVELS:
+                    raise ValueError(f"thresholds for {subsystem}.{metric}: unknown level {level!r}, use warn or fail")
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"thresholds for {subsystem}.{metric}.{level} must be a number, got {value!r}")
+                try:
+                    number = float(value)
+                except OverflowError:
+                    number = math.inf
+                if not math.isfinite(number):     # a limit that is not a finite number can never grade a value
+                    raise ValueError(f"thresholds for {subsystem}.{metric}.{level} must be a finite number, "
+                                     f"got {value!r}")
+                slot[level] = number
     return thresholds

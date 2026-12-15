@@ -16,6 +16,7 @@ One JSON object per line. Recognised keys (all optional except a timestamp):
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,10 +45,21 @@ class CompanionTimeline:
 
 
 def _number(obj: dict, *names: str, scale: float = 1.0) -> float | None:
+    """The first of ``names`` that holds a finite number.
+
+    ``json`` reads ``NaN`` and ``Infinity``, and integers of any size. A non-finite time would
+    reach the clock fit, and an integer too large for a float raised and lost the whole file
+    instead of one line.
+    """
     for name in names:
         value = obj.get(name)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value) * scale
+            try:
+                number = float(value) * scale
+            except OverflowError:
+                continue
+            if math.isfinite(number):
+                return number
     return None
 
 

@@ -93,7 +93,24 @@ class DiffError(ValueError):
 
 
 def _finite(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:       # an integer too large for a float (JSON has no size limit for integers)
+        return False
+
+
+def _delta(base, cand, digits: int):
+    """Candidate minus baseline, or None when either is missing or the difference is not a finite number.
+
+    Two finite values far enough apart differ by infinity, and a card with infinity in it cannot
+    be written as JSON: the write failed with exit 2 and hid a FAIL verdict.
+    """
+    if base is None or cand is None:
+        return None
+    delta = cand - base
+    return round(delta, digits) if _finite(delta) else None
 
 
 def _checked_limits(name: str, limits, source: str) -> dict:
@@ -244,7 +261,7 @@ def evaluate_gate(name: str, limits: dict, baseline: dict, candidate: dict, *, a
             raise DiffError(f"gate {name}: {key} must be a finite number, got {limits[key]!r}")
     base, cand = _value(baseline, path), _value(candidate, path)
     result = {"gate": name, "group": group, "label": label, "unit": unit, "baseline": base, "candidate": cand,
-              "delta": round(cand - base, 4) if base is not None and cand is not None else None,
+              "delta": _delta(base, cand, 4),
               "max": limits.get("max"), "max_increase": limits.get("max_increase"), "status": PASS, "reason": "",
               "no_data": False}
     if name == "recovery_time_s":
@@ -337,7 +354,7 @@ def compare(baseline: dict, candidate: dict, gates: dict | None = None, *, allow
     for label, unit, digits, path in COMPARED:
         base, cand = _value(baseline, path), _value(candidate, path)
         rows.append({"label": label, "unit": unit, "digits": digits, "baseline": base, "candidate": cand,
-                     "delta": round(cand - base, 6) if base is not None and cand is not None else None})
+                     "delta": _delta(base, cand, 6)})
     return {
         "schema": SCHEMA,
         "generator": {"name": "flight-time-machine", "version": __version__},

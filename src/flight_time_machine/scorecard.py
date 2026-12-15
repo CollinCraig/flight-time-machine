@@ -336,9 +336,18 @@ def _recorded_fault_window(path: Path) -> tuple[float, float] | None:
     try:
         window = json.loads(record.read_text(encoding="utf-8")).get("fault_window") or {}
         start, end = window.get("start"), window.get("end")
-    except (json.JSONDecodeError, AttributeError):
+    except (OSError, ValueError, AttributeError):
         return None
-    return (float(start), float(end)) if start is not None and end is not None else None
+    # The record is a file next to the log, not part of it: only a real window is taken from it.
+    for value in (start, end):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            if not math.isfinite(value):
+                return None
+        except OverflowError:
+            return None
+    return (float(start), float(end)) if start < end else None
 
 
 def analyze_file(path: str | Path, options: AnalyzeOptions | None = None) -> Analysis:

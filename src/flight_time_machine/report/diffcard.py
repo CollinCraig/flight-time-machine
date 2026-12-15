@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from ..diff import GROUPS
-from .page import badge, card, esc, fact, num, page, table
+from .page import badge, card, esc, fact, fnum, num, page, table
 from .svg import Series, landing_scatter, line_chart, status_icon
 
 
@@ -85,7 +85,7 @@ def build(card_data: dict) -> str:
                           f'{side["bytes"] / 1e6:.2f} MB' if side.get("bytes") else "n/a",
                           esc(side.get("firmware") or "unknown"), badge(side["status"]),
                           num(side.get("score"), 1), num(flight.get("air_time_s"), 1),
-                          esc(f"{fault[0]:.1f} to {fault[1]:.1f} s" if fault else "none")])
+                          esc(f"{fnum(fault[0], '.1f')} to {fnum(fault[1], '.1f')} s" if fault else "none")])
 
     charts = []
     limits = card_data["gate_limits"]
@@ -121,7 +121,7 @@ def build(card_data: dict) -> str:
             fact("Recovery time", num(recovery.get("recovery_time_s"), 2), "s"),
             fact("Position drift", num(recovery.get("max_position_drift_m"), 2), "m"),
         ])
-        modes = ", ".join(f"{m['mode']} at {m['t']:.1f} s" for m in recovery.get("mode_changes", [])) or "none"
+        modes = ", ".join(f"{m['mode']} at {fnum(m['t'], '.1f')} s" for m in recovery.get("mode_changes", [])) or "none"
         recovery_html = (f'<h2>Candidate fault and recovery</h2><div class="facts">{facts}</div>'
                          f'<p class="note">Mode changes after the fault began: {esc(modes)}.</p>')
 

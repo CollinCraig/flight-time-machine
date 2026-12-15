@@ -1,6 +1,7 @@
 """PX4 ULog (.ulg) reader built on pyulog."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -171,15 +172,35 @@ def load(path: str | Path) -> FlightLog:
             if flag[i] != flag[i - 1]:
                 log.events.append(Event(float(t[i]), "land" if flag[i] else "takeoff", "vehicle_land_detected"))
 
+    damaged = 0
     for name, value in ulog.initial_parameters.items():
-        log.params[name] = float(value)
+        number = _param_value(value)
+        if number is None:
+            damaged += 1
+        else:
+            log.params[name] = number
     for timestamp, name, value in ulog.changed_parameters:
-        log.param_changes.append((timestamp / 1e6, name, float(value)))
-        log.params[name] = float(value)
+        number = _param_value(value)
+        if number is None:
+            damaged += 1
+            continue
+        log.param_changes.append((timestamp / 1e6, name, number))
+        log.params[name] = number
+    if damaged:
+        log.notes.append(f"{damaged} parameter record(s) had no numeric value and were skipped")
     for message in ulog.logged_messages:
         log.events.append(Event(message.timestamp / 1e6, "text", str(message.message)))
     log.events.sort(key=lambda e: e.t)
     return log
+
+
+def _param_value(value) -> float | None:
+    """A parameter value as a finite float, or None. One damaged record must not lose the whole log."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _load_estimator(ulog: ULog, log: FlightLog) -> None:
