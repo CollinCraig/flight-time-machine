@@ -449,3 +449,216 @@ def test_batch_preflights_directory_conflicts(capsys, tmp_path, sitl_analysis):
                              "--html-out", str(tmp_path / other))
         assert code == 2 and not out and "batch output" in err
         assert not (tmp_path / "report-1").exists()
+
+
+# ---- fail closed -------------------------------------------------------------------------------------
+@pytest.fixture()
+def strict_gates(tmp_path):
+    path = tmp_path / "strict_gates.yaml"
+    path.write_text("landing_cep_cm: {max: 0.5}\n", encoding="utf-8")
+    return str(path)
+
+
+def test_diff_never_passes_without_data(capsys, sitl_fixture, sitl_analysis, tmp_path):
+    from flight_time_machine.scorecard import write_json
+    base = str(sitl_fixture)
+    data = sitl_fixture.read_bytes()
+    stub = tmp_path / "stub.bin"                                 # the first 5%: nothing to grade, an error
+    stub.write_bytes(data[:data.index(b"\xa3\x95", int(len(data) * 0.05))])
+    code, out, err = run(capsys, "diff", base, str(stub))
+    assert code == 2 and "verdict" not in out and "stub.bin" in err
+    cut = tmp_path / "cut.bin"                                   # the first 30%: some gates have no data
+    cut.write_bytes(data[:data.index(b"\xa3\x95", int(len(data) * 0.30))])
+    code, out, _err = run(capsys, "diff", base, str(cut))
+    assert code == 1 and "verdict: FAIL" in out and "no data" in out and "verdict: PASS" not in out
+    assert run(capsys, "diff", base, str(cut), "--allow-na", "--require-graded", "5")[0] == 1
+    assert run(capsys, "diff", base, str(cut), "--report-only")[0] == 0
+    # A scorecard that lost one measurement fails that gate; with NA allowed, the count still decides.
+    lost = json.loads(json.dumps(sitl_analysis.scorecard))
+    del lost["metrics"]["landing"]["cep50_cm"]
+    partial = str(write_json(lost, tmp_path / "partial.json"))
+    code, out, _err = run(capsys, "diff", base, partial)
+    assert code == 1 and "verdict: FAIL" in out and "no data" in out
+    assert run(capsys, "diff", base, partial, "--allow-na")[0] == 0
+    code, out, _err = run(capsys, "diff", base, partial, "--allow-na", "--require-graded", "5")
+    assert code == 1 and "verdict: NO_DATA" in out and "4 of 6 gates could be graded" in out
+    assert run(capsys, "diff", base, partial, "--allow-na", "--require-graded", "5", "--report-only")[0] == 0
+    assert run(capsys, "diff-batch", base, base, partial)[0] == 1
+    # Nothing usable at all stays an error (exit 2), with or without --allow-na and --report-only.
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({**sitl_analysis.scorecard, "metrics": {}}), encoding="utf-8")
+    for extra in ([], ["--allow-na"], ["--report-only"]):
+        code, out, err = run(capsys, "diff", base, str(empty), *extra)
+        assert code == 2 and not out and "empty.json" in err
+    code, out, _err = run(capsys, "diff", base, base, "--require-graded", "6")
+    assert code == 1 and "verdict: NO_DATA" in out
+    assert run(capsys, "diff", base, base, "--require-graded", "5")[0] == 0
+    code, _out, err = run(capsys, "diff", base, base, "--require-graded", "0")
+    assert code == 2 and "must be graded" in err
+    nan_scorecard = tmp_path / "nan.json"                        # not strict JSON, but Python reads it
+    nan_scorecard.write_text(json.dumps({**sitl_analysis.scorecard, "series": None}).replace(
+        '"cep50_cm": ', '"cep50_cm": NaN, "was": '), encoding="utf-8")
+    code, out, err = run(capsys, "diff", base, str(nan_scorecard))
+    assert code == 2 and not out and "nan.json" in err and "non-finite" in err
+    for text in ("alt_overshoot_m: {max: .nan}\n", "alt_overshoot_m: {max: .inf}\n"):
+        gates = tmp_path / "nan_gates.yaml"
+        gates.write_text(text, encoding="utf-8")
+        code, out, err = run(capsys, "diff", base, base, "--gates", str(gates))
+        assert code == 2 and "nan_gates.yaml: invalid alt_overshoot_m.max" in err and "verdict" not in out
+
+
+class _ClosedPipe:
+    """A stdout whose reader went away."""
+    encoding = "utf-8"
+
+    def write(self, _text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_a_failed_gate_is_never_exit_0_on_a_closed_stdout(capsys, sitl_fixture, strict_gates, tmp_path, monkeypatch):
+    base = str(sitl_fixture)
+    json_out = tmp_path / "closed.json"
+    for argv, expected in ((["diff", base, base, "--gates", strict_gates, "--json-out", str(json_out)], 1),
+                           (["diff", base, base, "--gates", strict_gates, "--json"], 1),
+                           (["diff", base, base], 0),
+                           (["diff", base, str(tmp_path / "missing.bin")], 2),
+                           (["analyze", str(tmp_path / "missing.bin")], 2)):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", _ClosedPipe())
+            code = cli.main(argv)
+            if not isinstance(sys.stdout, _ClosedPipe):
+                sys.stdout.close()                               # the quiet replacement the CLI installed
+        assert code == expected, argv
+    assert json.loads(json_out.read_text(encoding="utf-8"))["verdict"] == "FAIL"   # the work was still done
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("extra, expected", [(["--gates", "GATES"], 1), ([], 0), (["--gates", "GATES", "--json"], 1)])
+def test_exit_status_survives_a_reader_that_closes_the_pipe(sitl_fixture, strict_gates, extra, expected):
+    argv = [sys.executable, "-m", "flight_time_machine.cli", "diff", str(sitl_fixture), str(sitl_fixture)]
+    argv += [strict_gates if item == "GATES" else item for item in extra]
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.stdout.close()                                       # like "ftm diff ... | head -0"
+    stderr = process.stderr.read().decode("utf-8", "replace")
+    process.stderr.close()
+    assert process.wait(timeout=300) == expected
+    assert "Traceback" not in stderr and "Exception ignored" not in stderr
+
+
+# ---- the JSON result object --------------------------------------------------------------------------
+def run_json(capsys, *argv: str) -> tuple[int, dict, str]:
+    """Run with --json. Stdout must be exactly one JSON object on one line."""
+    code, out, err = run(capsys, *argv)
+    assert out.endswith("\n") and out.count("\n") == 1, out[:200]
+    result = json.loads(out)
+    assert list(result) == ["schema", "version", "command", "ok", "exit_code", "verdict", "data", "error"]
+    assert result["schema"] == "ftm.result/1" and result["version"] == __version__
+    assert result["exit_code"] == code and result["ok"] is (code == 0)
+    return code, result, err
+
+
+def test_json_result_for_diff(capsys, sitl_fixture, strict_gates, tmp_path):
+    base = str(sitl_fixture)
+    code, result, err = run_json(capsys, "diff", base, base, "--json", "--json-out", str(tmp_path / "card.json"))
+    assert code == 0 and result["command"] == "diff" and result["verdict"] == "PASS" and result["error"] is None
+    assert "verdict: PASS" in err                               # the text for people moved to stderr
+    card = result["data"]["card"]
+    assert card["schema"] == "ftm.diff/1" and card["graded"] == 5 and "series" not in card
+    assert result["data"]["files"] == {"json": str(tmp_path / "card.json")}
+    code, result, _err = run_json(capsys, "--json", "diff", base, base, "--gates", strict_gates)
+    assert code == 1 and result["verdict"] == "FAIL" and result["error"]["code"] == "gate_failed"
+    assert "Landing CEP50" in result["error"]["message"]
+    code, result, _err = run_json(capsys, "diff", base, base, "--gates", strict_gates, "--report-only", "--json")
+    assert code == 0 and result["ok"] and result["verdict"] == "FAIL" and result["error"]["code"] == "gate_failed"
+    code, result, _err = run_json(capsys, "diff", base, base, "--require-graded", "6", "--json")
+    assert code == 1 and result["verdict"] == "NO_DATA" and result["error"]["code"] == "no_data"
+    code, result, _err = run_json(capsys, "diff-batch", base, base, base, "--json")
+    assert code == 0 and result["command"] == "diff-batch" and len(result["data"]["cards"]) == 2
+    first = run(capsys, "diff", base, base, "--json")[1]
+    assert first == run(capsys, "diff", base, base, "--json")[1]   # the same input gives the same bytes
+
+
+def test_json_result_for_errors(capsys, sitl_fixture, tmp_path):
+    code, result, err = run_json(capsys, "analyze", str(tmp_path / "nope.bin"), "--json")
+    assert code == 2 and result["verdict"] is None and result["data"] is None
+    assert result["error"] == {"code": "not_found", "message": "log file not found: nope.bin"}
+    assert err.strip() == "ftm: error: log file not found: nope.bin"
+    code, result, _err = run_json(capsys, "diff", str(sitl_fixture), __file__, "--json")
+    assert code == 2 and result["error"]["code"] == "bad_input"
+    with pytest.raises(SystemExit) as stop:                     # a usage error is still reported as an object
+        cli.main(["diff", "--json"])
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert stop.value.code == 2 and result["exit_code"] == 2 and not result["ok"]
+    assert result["error"]["code"] == "usage" and "required" in result["error"]["message"]
+    assert "usage: ftm diff" in captured.err
+
+
+def test_json_result_for_analyze_and_the_other_commands(capsys, sitl_fixture, tmp_path):
+    code, result, err = run_json(capsys, "analyze", str(sitl_fixture), "--json")
+    assert code == 0 and result["verdict"] == "PASS" and "overall: PASS" in err
+    assert result["data"]["scorecard"]["schema"] == "ftm.scorecard/1" and "series" not in result["data"]["scorecard"]
+    limits = tmp_path / "strict.yaml"
+    limits.write_text("tracking:\n  yaw_rmse_deg: {warn: 0.1, fail: 0.2}\n", encoding="utf-8")
+    code, result, _err = run_json(capsys, "analyze", str(sitl_fixture), "--thresholds", str(limits), "--json")
+    assert code == 1 and result["verdict"] == "FAIL" and result["error"]["code"] == "flight_failed"
+    code, result, _err = run_json(capsys, "plan", str(sitl_fixture), "--json")
+    assert code == 0 and result["data"]["plan"]["takeoff_alt_m"] == 5.0
+    code, result, _err = run_json(capsys, "profiles", "--json")
+    assert code == 0 and "gps-dropout" in [row["name"] for row in result["data"]["fault_profiles"]]
+    code, result, _err = run_json(capsys, "hil", "selftest", "--json")
+    assert code == 0 and result["command"] == "hil selftest" and result["verdict"] == "PASS"
+    assert len(result["data"]["steps"]) == 12 and all(row["ok"] for row in result["data"]["steps"])
+    code, result, _err = run_json(capsys, "hil", "feed", str(sitl_fixture), "--max-seconds", "3", "--json")
+    assert code == 0 and result["verdict"] == "PASS" and result["data"]["feed"]["clean"] is True
+    code, result, _err = run_json(capsys, "hil", "feed", str(sitl_fixture), "--max-seconds", "3", "--dry-run",
+                                  "--json")
+    assert code == 0 and len(result["data"]["stream"]["stream_sha256"]) == 64
+
+
+def test_selftest_command(capsys):
+    code, out, err = run(capsys, "selftest", "--skip-firmware")
+    assert code == 0 and err == "" and "selftest: 5 passed, 0 failed, 1 skipped" in out
+    code, result, _err = run_json(capsys, "selftest", "--json")
+    checks = {row["id"]: row["status"] for row in result["data"]["checks"]}
+    assert code == 0 and result["verdict"] == "PASS"
+    assert list(checks) == ["protocol.frames", "hil.loopback", "hil.sim_stop_replay", "hil.feed_refusal",
+                            "diff.fail_closed", "firmware.parity"]
+    assert set(list(checks.values())[:5]) == {"pass"} and checks["firmware.parity"] in ("pass", "skip")
+
+
+def test_selftest_reports_a_failed_check(capsys, monkeypatch):
+    from flight_time_machine import diff
+    original = diff.compare
+    monkeypatch.setattr(diff, "compare", lambda *a, **k: dict(original(*a, **k), verdict="PASS"))   # fails open
+    code, result, _err = run_json(capsys, "selftest", "--skip-firmware", "--json")
+    assert code == 1 and result["verdict"] == "FAIL" and result["error"]["code"] == "selftest_failed"
+    assert {row["id"] for row in result["data"]["checks"] if row["status"] == "fail"} == {"diff.fail_closed"}
+
+
+def test_hil_feed_reports_refused_commands(capsys, sitl_fixture, monkeypatch):
+    from flight_time_machine.hil import HilBridge, LoopbackTransport
+
+    def latched(_args):
+        bridge = HilBridge(LoopbackTransport())
+        bridge.heartbeat()
+        bridge.transport.device.sim_stop_pressed = True
+        bridge.wait(20)
+        bridge.transport.device.sim_stop_pressed = False         # SIM STOP is latched: the device refuses the feed
+        return bridge
+
+    monkeypatch.setattr(cli, "_open_bridge", latched)
+    argv = ["hil", "feed", str(sitl_fixture), "--max-seconds", "20", "--fault-window", "50", "55"]
+    code, out, _err = run(capsys, *argv)
+    assert code == 1 and "2 refused" in out and "feed: NOT CLEAN" in out and "CRC errors 0, sequence gaps 0" in out
+    code, result, _err = run_json(capsys, *argv, "--json")
+    assert code == 1 and result["verdict"] == "FAIL" and result["error"]["code"] == "feed_not_clean"
+    feed = result["data"]["feed"]
+    assert (feed["commands_sent"], feed["commands_acked"], feed["commands_denied"]) == (2, 0, 2)
+    assert feed["samples_refused"] > 100 and feed["clean"] is False
+    with pytest.raises(SystemExit):
+        cli.main(["hil", "feed", str(sitl_fixture), "--rate", "0"])
+    capsys.readouterr()

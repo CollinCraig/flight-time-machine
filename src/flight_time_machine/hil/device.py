@@ -21,7 +21,7 @@ def _i16(value: int) -> int:
 
 
 class MockDevice:
-    FW_MAJOR, FW_MINOR = 1, 0
+    FW_MAJOR, FW_MINOR = 1, 1
 
     def __init__(self):
         self.parser = p.FrameParser()
@@ -72,8 +72,10 @@ class MockDevice:
         return self.replay is not None and self.now_ms - self.replay_ms <= REPLAY_TIMEOUT_MS
 
     def _clear_injections(self) -> None:
+        """Drop everything the host put in place of the hardware: injections and the replay source."""
         self.inject = None
         self.batt = None
+        self.replay = None
         if self.gps_mode != p.GPS_OK:
             self.gps_mode, self.gps_until_ms = p.GPS_OK, 0
             self._event(p.EV_GPS_FAULT_END)
@@ -134,6 +136,9 @@ class MockDevice:
             self._queue_frame(p.MSG_STATUS, self.status().pack())
             return
         if kind == p.MSG_REPLAY_SAMPLE:
+            if self.sim_stop_latched:
+                self._ack(frame, p.ACK_DENIED)     # SIM STOP also stops the replay source
+                return
             self.replay, self.replay_ms = p.ReplaySample.unpack(frame.payload), self.now_ms
             return
         if kind == p.MSG_CLEAR_FAULTS:
@@ -212,7 +217,6 @@ class MockDevice:
         if self.watchdog_armed and not self.watchdog_expired and now_ms - self.last_host_ms > p.WATCHDOG_MS:
             self.watchdog_expired = True
             self._clear_injections()
-            self.replay = None
             self._event(p.EV_WATCHDOG)
         if self.gps_mode != p.GPS_OK and self.gps_until_ms and now_ms >= self.gps_until_ms:
             self.gps_mode, self.gps_until_ms = p.GPS_OK, 0

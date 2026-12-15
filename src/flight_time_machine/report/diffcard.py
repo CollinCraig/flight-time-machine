@@ -57,8 +57,9 @@ def build(card_data: dict) -> str:
         f'<div class="meta"><span>baseline <span class="mono">{esc(base["file"])}</span></span>'
         f'<span>candidate <span class="mono">{esc(cand["file"])}</span></span></div>'
         f'<p class="sub" style="margin-top:10px;max-width:760px">{esc(card_data["summary"])}</p></div>'
-        f'<div class="verdict">{status_icon(verdict)}<div><div class="lab">Regression verdict</div>'
-        f'<div class="big">{esc(verdict)}</div></div></div></header>'
+        f'<div class="verdict">{status_icon("FAIL" if verdict == "NO_DATA" else verdict)}<div>'
+        f'<div class="lab">Regression verdict</div>'
+        f'<div class="big">{esc(verdict.replace("_", " "))}</div></div></div></header>'
     )
     gate_rows = []
     for gate in card_data["gates"]:

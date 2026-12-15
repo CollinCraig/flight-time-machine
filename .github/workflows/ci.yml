@@ -9,11 +9,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      FTM_REQUIRE_COMPILER: "1"   # the firmware parity tests fail, instead of skipping, without a C compiler
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -23,3 +34,38 @@ jobs:
         run: python -m pip install ".[dev]"
       - name: Run offline tests
         run: pytest -v -k "not sitl_e2e"
+      - name: Offline self-test (JSON result)
+        run: ftm selftest --json --require-firmware
+
+  firmware-sanitizers:
+    name: C99 core under ASan and UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      FTM_REQUIRE_COMPILER: "1"
+      FTM_HARNESS_SANITIZE: "1"   # builds the harness with the flags checked in the first step below
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the C99 harness with ASan and UBSan
+        working-directory: hil_bridge/firmware
+        run: |
+          gcc --version
+          gcc -std=c99 -Wall -Wextra -Werror -O1 -g \
+            -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -I ftm_hil_bridge -o "$RUNNER_TEMP/ftm_core_harness" host_test/ftm_core_harness.c
+          printf 'T 20\nT 40\n' | "$RUNNER_TEMP/ftm_core_harness"
+      - name: Install package and test dependencies
+        run: python -m pip install ".[dev]"
+      - name: Differential tests under the sanitizers (self-test, replay, SIM STOP, 6000-op fuzz)
+        run: pytest -v tests/test_hil_loopback.py -k "firmware_core or sim_stop_property"
+      - name: Offline self-test under the sanitizers
+        run: ftm selftest --json --require-firmware

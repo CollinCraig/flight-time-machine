@@ -14,7 +14,7 @@ resulting state is reported back to the PC.
 | Arduino sketch | [firmware/ftm_hil_bridge/ftm_hil_bridge.ino](firmware/ftm_hil_bridge/ftm_hil_bridge.ino) (hardware I/O only) |
 | Protocol and device logic | [firmware/ftm_hil_bridge/ftm_protocol.h](firmware/ftm_hil_bridge/ftm_protocol.h), [firmware/ftm_hil_bridge/ftm_core.h](firmware/ftm_hil_bridge/ftm_core.h) (plain C99, no dependencies) |
 | PC test harness for the device logic | [firmware/host_test/ftm_core_harness.c](firmware/host_test/ftm_core_harness.c) |
-| Host library | `src/flight_time_machine/hil/` (`protocol`, `bridge`, `feeder`, `device`, `selftest`) |
+| Host library | `src/flight_time_machine/hil/` (`protocol`, `bridge`, `feeder`, `device`, `selftest`, `parity`) |
 | Commands | `ftm hil selftest`, `ftm hil feed`, `ftm hil monitor` |
 
 Status: the firmware compiles for `arduino:renesas_uno:unor4wifi` (64,444 bytes, 24 percent of
@@ -26,7 +26,8 @@ checks below before trusting it on a bench.
 
 - **Replay source.** `REPLAY_SAMPLE` frames carry accelerometer, gyro, pack voltage, current and
   GPS fix from a recorded flight. While they arrive, the bridge reports them in place of its own
-  LSM6DSOX readings. When they stop for 500 ms it falls back to the real sensor.
+  LSM6DSOX readings. When they stop for 500 ms it falls back to the real sensor. SIM STOP and the
+  host watchdog stop the replay source at once.
 - **IMU bias, noise and clip injection.** `IMU_INJECT` adds a constant bias per axis, uniform
   noise from a seeded xorshift32 generator, and a saturation level. Clipped samples are counted.
   The same seed gives identical noise in the host-compiled C99 core and the Python mock (the
@@ -106,7 +107,7 @@ millivolts, current in centiamps, resistance in milliohms, glitch offsets in dec
 | `0x10` | IMU_INJECT | 20 | `i16[3] bias_accel_mg`, `i16[3] bias_gyro`, `u16 noise_accel_mg`, `u16 noise_gyro`, `u16 clip_accel_mg` (0 = off), `u16 seed` |
 | `0x11` | GPS_FAULT | 8 | `u8 mode` (0 ok, 1 dropout, 2 glitch), `u8 reserved`, `i16 glitch_north_dm`, `i16 glitch_east_dm`, `u16 duration_ms` (0 = until cleared) |
 | `0x12` | BATT_SIM | 10 | `u8 flags` (bit 0: use `rest_mv` instead of replay voltage or potentiometer), `u8 cells` (1 to 12, validated and stored without scaling), `u16 rest_mv`, `u16 resistance_mohm`, `u16 load_ca` (0 = use the replayed current), `u16 extra_sag_mv` |
-| `0x13` | REPLAY_SAMPLE | 18 | `i16[3] accel_mg`, `i16[3] gyro`, `u16 batt_mv`, `u16 batt_ca`, `u8 gps_fix`, `u8 flags` (bit 0 armed, bit 1 inside the fault window). No reply. |
+| `0x13` | REPLAY_SAMPLE | 18 | `i16[3] accel_mg`, `i16[3] gyro`, `u16 batt_mv`, `u16 batt_ca`, `u8 gps_fix`, `u8 flags` (bit 0 armed, bit 1 inside the fault window). No reply when accepted; `ACK DENIED` while SIM STOP is latched. |
 | `0x1F` | CLEAR_FAULTS | 0 | Drops every injection and releases the SIM STOP latch. Refused while the button is held. |
 | `0x20` | REQUEST_STATUS | 0 | Answered with STATUS. |
 
@@ -140,12 +141,16 @@ active, bit 4 GPS fault active, bit 5 battery simulation active, bit 6 IMU injec
 
 The bridge injects faults on purpose, so the ways out are simple and local to the board.
 
-1. **SIM STOP latches.** One press on SW1 (or a contact closure on J6) drops every injection in
-   the same pass of the main loop, turns the red LED on and makes the board refuse `IMU_INJECT`,
-   `GPS_FAULT` and `BATT_SIM` with `DENIED`. Only `CLEAR_FAULTS`, sent with the button released,
-   unlatches it. A press shorter than a loop pass is still caught by the interrupt. Note that
-   `ftm hil feed` sends `CLEAR_FAULTS` when a feed finishes, so the latch clears once the button
-   is released and the feed exits.
+1. **SIM STOP latches.** One press on SW1 (or a contact closure on J6) drops every injection and
+   the replay source in the same pass of the main loop, turns the red LED on and makes the board
+   refuse `IMU_INJECT`, `GPS_FAULT`, `BATT_SIM` and `REPLAY_SAMPLE` with `DENIED`. While it is
+   latched the board reports its own sensor and potentiometer readings only. Only
+   `CLEAR_FAULTS`, sent with the button released, unlatches it, and the replay source stays off
+   until a new sample arrives. A press shorter than a loop pass is still caught by the interrupt.
+   `ftm hil feed` counts every refusal and exits 1, so a stopped board is never reported as a
+   clean feed. Note that `ftm hil feed` sends `CLEAR_FAULTS` when a feed finishes, so the latch
+   clears once the button is released and the feed exits. This is firmware 1.1; a board that
+   reports 1.0 in `STATUS` keeps replaying after SIM STOP and should be reflashed.
 2. **Host watchdog.** If no valid frame arrives for 1500 ms (host stops sending, PC asleep, or
    program crashed) the board drops every injection and the replay source and blinks the red LED.
    It reports again as soon as the host is back. `ftm hil` sends a heartbeat every 500 ms.
@@ -255,8 +260,16 @@ finally:
 - **firmware parity:** `ftm_core.h` is compiled on the PC (`cc`, `gcc` or `clang`; on Windows
   `gcc` inside WSL) and driven with the exact byte and clock sequence of the self-test, of a
   replay with injection, and of 6000 random operations with corrupted, truncated and nonsense
-  frames. Its output must equal the mock's, byte for byte. These three tests are skipped when no
-  C compiler is found.
+  frames, and of a replay that is cut by SIM STOP. Its output must equal the mock's, byte for
+  byte. These tests are skipped when no C compiler is found (set `FTM_REQUIRE_COMPILER=1` to
+  fail instead);
+- **a safety property on top of parity:** equal output only shows that the two implementations
+  agree, so every `IMU_STATE` and `STATUS` frame queued while SIM STOP is latched must report
+  the real sensor and potentiometer values with no replay, injection or fault flag. The fuzz run
+  must reach that state, and a test checks that a model which keeps replaying is caught;
+- **sanitizers:** with `FTM_HARNESS_SANITIZE=1` the harness is built with
+  `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`, and any
+  report fails the test. CI runs the parity tests this way.
 
 The hardware I/O in the `.ino` file (I2C, ADC, LEDs, the interrupt) is not covered by any
 automated test. That is what the bring-up list is for.

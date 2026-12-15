@@ -2,17 +2,15 @@
 from __future__ import annotations
 
 import os
-import random
-import shutil
-import subprocess
-import uuid
 from pathlib import Path
 
 import pytest
 
 from flight_time_machine.hil import (BridgeError, HilBridge, LoopbackTransport, MockDevice, build_feed, run_feed,
                                      run_selftest)
+from flight_time_machine.hil import parity
 from flight_time_machine.hil import protocol as p
+from flight_time_machine.hil.parity import RecordingDevice
 from flight_time_machine.ingest import load_log
 
 FIRMWARE = Path(__file__).resolve().parents[1] / "hil_bridge" / "firmware"
@@ -46,7 +44,7 @@ def test_loopback_is_deterministic():
 def test_status_and_telemetry_rates():
     bridge = make_bridge()
     status = bridge.request_status()
-    assert (status.fw_major, status.fw_minor) == (1, 0)
+    assert (status.fw_major, status.fw_minor) == (1, 1)
     assert status.flags == p.ST_IMU_OK and status.batt_mv == status.pot_mv == 15500
     before = bridge.stats.imu_states
     bridge.wait(1000)
@@ -136,6 +134,61 @@ def test_sim_stop_latches_and_blocks_injection():
     assert bridge.inject_imu(p.ImuInject()).ok
     kinds = [kind for _t, kind, _d in bridge.stats.events]
     assert p.EV_SIM_STOP in kinds and p.EV_SIM_STOP_RELEASED in kinds
+
+
+def test_sim_stop_stops_the_replay_source():
+    bridge = make_bridge()
+    device = bridge.transport.device
+    sample = p.ReplaySample(accel_mg=(111, 222, -333), gyro_ddps=(40, 50, 60), batt_mv=11000, batt_ca=900)
+    bridge.send(p.MSG_REPLAY_SAMPLE, sample)
+    bridge.wait(40)
+    assert bridge.last_imu.accel_mg == (111, 222, -333) and bridge.request_status().batt_mv == 11000
+    device.sim_stop_pressed = True
+    bridge.wait(30)
+    device.sim_stop_pressed = False
+    status = bridge.request_status()
+    assert status.flags & p.ST_SIM_STOP and not status.flags & p.ST_REPLAY
+    assert status.batt_mv == status.pot_mv == 15500              # the potentiometer, not the replayed pack
+    bridge.wait(40)
+    assert bridge.last_imu.accel_mg == (0, 0, 1000) and bridge.last_imu.flags == 0
+    # While latched, new samples are refused and change nothing.
+    assert bridge.command(p.MSG_REPLAY_SAMPLE, sample, check=False).result == p.ACK_DENIED
+    bridge.wait(40)
+    assert not device.replay_active() and bridge.last_imu.accel_mg == (0, 0, 1000)
+    assert bridge.request_status().batt_mv == 15500
+    # Releasing the latch does not bring the old sample back; a new one is accepted again.
+    assert bridge.clear_faults().ok
+    bridge.wait(40)
+    assert bridge.last_imu.accel_mg == (0, 0, 1000)
+    bridge.send(p.MSG_REPLAY_SAMPLE, sample)
+    bridge.wait(40)
+    assert bridge.last_imu.accel_mg == (111, 222, -333) and bridge.last_imu.flags & p.IS_REPLAY
+
+
+def test_feed_is_not_clean_when_the_device_refuses_it(sitl_fixture):
+    log = load_log(sitl_fixture)
+    plan = build_feed(log, max_seconds=20.0, fault_window=(log.t_start + 50.0, log.t_start + 55.0))
+    assert len(plan.commands) == 2
+    clean = run_feed(make_bridge(), plan)
+    assert clean["clean"] and (clean["commands_sent"], clean["commands_acked"]) == (2, 2)
+    assert clean["commands_denied"] == clean["commands_unacked"] == clean["samples_refused"] == 0
+
+    bridge = make_bridge()
+    device = bridge.transport.device
+    device.sim_stop_pressed = True
+    bridge.wait(20)
+    device.sim_stop_pressed = False                              # latched: every fault command is refused
+    refused = run_feed(bridge, plan)
+    assert not refused["clean"]
+    assert (refused["commands_sent"], refused["commands_acked"], refused["commands_denied"]) == (2, 0, 2)
+    assert refused["samples_refused"] > 100 and not refused["final_status_flags"] & (p.ST_REPLAY | p.ST_GPS_FAULT)
+    assert refused["device_crc_errors"] == 0 and refused["device_seq_gaps"] == 0
+
+    lossy = make_bridge()
+    lossy.transport.corrupt_to_device = (                         # the link loses every fault command
+        lambda data: b"" if len(data) > 3 and data[3] == p.MSG_GPS_FAULT else data)
+    lost = run_feed(lossy, plan)
+    assert not lost["clean"] and lost["commands_unacked"] == 2 and lost["commands_denied"] == 0
 
 
 def test_watchdog_drops_injection_and_replay_after_host_silence():
@@ -260,88 +313,31 @@ def test_feed_needs_a_flight():
 
 
 # ---- firmware parity: the C core the sketch runs, compiled on this machine, against MockDevice ----------
-class RecordingDevice(MockDevice):
-    """A MockDevice that writes down everything done to it, as a script for the C harness."""
-
-    def __init__(self):
-        object.__setattr__(self, "script", [])
-        object.__setattr__(self, "expected", [])
-        super().__init__()
-
-    def __setattr__(self, name, value):
-        if name == "sim_stop_pressed" and getattr(self, name, None) is not None and value != getattr(self, name):
-            self.script.append(f"P {int(bool(value))}")
-        elif name == "pot_mv" and hasattr(self, "pot_mv"):
-            self.script.append(f"V {int(value)}")
-        elif name == "sensor_accel_mg" and hasattr(self, "sensor_gyro_ddps"):
-            self.script.append("A %d %d %d %d %d %d" % (*value, *self.sensor_gyro_ddps))
-        elif name == "imu_ok" and hasattr(self, "imu_ok"):
-            self.script.append(f"I {int(bool(value))}")
-        object.__setattr__(self, name, value)
-
-    def receive(self, data: bytes) -> None:
-        for i in range(0, len(data), 180):
-            self.script.append("R " + data[i:i + 180].hex())
-        super().receive(data)
-
-    def tick(self, now_ms: int) -> bytes:
-        self.script.append(f"T {now_ms}")
-        out = super().tick(now_ms)
-        if out:
-            self.expected.append(f"{now_ms} {out.hex()}")
-        return out
-
-
-def _compiler():
-    """A C compiler as (argv prefix, kind), or None. On Windows the compiler inside WSL is used."""
-    for name in ("cc", "gcc", "clang"):
-        if shutil.which(name):
-            return [name], "native"
-    if os.name == "nt" and shutil.which("wsl.exe"):
-        distro = os.environ.get("FTM_WSL_DISTRO")
-        prefix = ["wsl.exe"] + (["-d", distro] if distro else [])
-        try:
-            probe = subprocess.run(prefix + ["--exec", "gcc", "--version"], capture_output=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if probe.returncode == 0:
-            return prefix, "wsl"
-    return None
-
-
-def _run_harness(script: list[str], tmp_path: Path) -> list[str]:
-    compiler = _compiler()
-    if compiler is None:
+def _assert_parity(device: RecordingDevice, tmp_path) -> None:
+    """Skip without a C compiler, unless FTM_REQUIRE_COMPILER is set (CI), where that is a failure."""
+    if parity.find_compiler() is None and not os.environ.get("FTM_REQUIRE_COMPILER"):
         pytest.skip("no C compiler on this machine (cc, gcc, clang, or gcc inside WSL)")
-    prefix, kind = compiler
-    flags = ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-I", "ftm_hil_bridge"]
-    text = "\n".join(script) + "\n"
-    if kind == "native":
-        binary = tmp_path / "ftm_core_harness"
-        subprocess.run(prefix + flags + ["-o", str(binary), "host_test/ftm_core_harness.c"], cwd=FIRMWARE,
-                       check=True, capture_output=True, timeout=120)
-        run = subprocess.run([str(binary)], input=text, capture_output=True, text=True, check=True, timeout=120)
-    else:
-        binary = f"/tmp/ftm-core-harness-{uuid.uuid4().hex[:12]}"
-        base = prefix + ["--cd", str(FIRMWARE), "--exec"]
-        try:
-            subprocess.run(base + ["gcc"] + flags + ["-o", binary, "host_test/ftm_core_harness.c"], check=True,
-                           capture_output=True, timeout=180)
-            run = subprocess.run(prefix + ["--exec", binary], input=text, capture_output=True, text=True,
-                                 check=True, timeout=180)
-        finally:
-            subprocess.run(prefix + ["--exec", "rm", "-f", binary], capture_output=True, timeout=60)
-    return run.stdout.split("\n")
+    assert parity.check_parity(device, tmp_path, firmware=FIRMWARE) == len(device.expected)
 
 
-def _assert_parity(device: RecordingDevice, tmp_path: Path) -> None:
-    lines = [line.strip() for line in _run_harness(device.script, tmp_path) if line.strip()]
-    assert lines[-1] == (f"END {device.parser.frames_ok & 0xFFFF} {device.parser.crc_errors & 0xFFFF} "
-                         f"{device.parser.seq_gaps & 0xFFFF} {device.tx_dropped}")
-    produced = lines[:-1]
-    assert len(produced) == len(device.expected)
-    for got, want in zip(produced, device.expected):
-        assert got == want, f"firmware core and MockDevice disagree:\n  C:      {got}\n  Python: {want}"
+def test_recording_device_checks_the_sim_stop_property():
+    """The fuzz property has teeth: a model that keeps replaying while latched is caught."""
+    class Leaky(RecordingDevice):
+        def _clear_injections(self):
+            replay = self.replay
+            super()._clear_injections()
+            self.replay = replay                                  # the old behaviour: SIM STOP left the replay on
+
+    def press(device):
+        device.receive(p.encode_frame(p.MSG_REPLAY_SAMPLE, 0, 0, p.ReplaySample(accel_mg=(5, 6, 7)).pack()))
+        device.sim_stop_pressed = True
+        for ms in range(1, 60):
+            device.tick(ms)
+    good = RecordingDevice()
+    press(good)
+    assert good.latched_frames >= 2 and good.replay_stopped == 1
+    with pytest.raises(parity.ParityError, match="SIM STOP is latched"):
+        press(Leaky())
 
 
 def test_firmware_core_matches_mock_device_on_the_selftest(tmp_path):
@@ -365,42 +361,28 @@ def test_firmware_core_matches_mock_device_on_a_replay(tmp_path, sitl_fixture):
     _assert_parity(device, tmp_path)
 
 
-def test_firmware_core_matches_mock_device_under_fuzz(tmp_path):
-    rng = random.Random(20260101)
+def test_firmware_core_matches_mock_device_on_a_stopped_replay(tmp_path, sitl_fixture):
+    """SIM STOP in the middle of a replay: the C core must stop the replay source exactly like the model."""
     device = RecordingDevice()
-    now, seq = 0, 0
-    sizes = dict(p.PAYLOAD_SIZES)
-    for _ in range(6000):
-        roll = rng.random()
-        if roll < 0.45:
-            now += rng.choice((1, 1, 1, 2, 3, 5, 7, 20, 40)) if rng.random() < 0.98 else rng.randint(400, 2500)
-            device.tick(now)
-        elif roll < 0.80:
-            kind = rng.choice(list(sizes) + [0x33, 0x7F, 0xEE])
-            length = sizes.get(kind, 0) if rng.random() < 0.9 else rng.randint(0, 64)
-            payload = bytes(rng.randrange(256) for _ in range(length))
-            if kind == p.MSG_BATT_SIM and length == 10 and rng.random() < 0.8:
-                payload = bytes((payload[0], rng.randint(1, 12))) + payload[2:]
-            if kind == p.MSG_GPS_FAULT and length == 8 and rng.random() < 0.8:
-                payload = bytes((rng.randint(0, 2),)) + payload[1:]
-            frame = bytearray(p.encode_frame(kind, seq, now, payload))
-            seq = (seq + rng.choice((1, 1, 1, 1, 2))) & 0xFFFF
-            if rng.random() < 0.08:
-                frame[rng.randrange(len(frame))] ^= 1 << rng.randrange(8)
-            if rng.random() < 0.05:
-                frame = frame[:rng.randrange(1, len(frame))]       # a truncated frame
-            device.receive(bytes(frame))
-        elif roll < 0.90:
-            junk = bytes(rng.choice((0xA5, 0x5A, 0x01, rng.randrange(256))) for _ in range(rng.randint(1, 90)))
-            device.receive(junk)
-        elif roll < 0.94:
-            device.sim_stop_pressed = not device.sim_stop_pressed
-        elif roll < 0.97:
-            device.sensor_gyro_ddps = tuple(rng.randint(-3000, 3000) for _ in range(3))
-            device.sensor_accel_mg = tuple(rng.randint(-4000, 4000) for _ in range(3))
-        elif roll < 0.99:
-            device.pot_mv = rng.randint(12800, 16800)
-        else:
-            device.imu_ok = not device.imu_ok
+    bridge = HilBridge(LoopbackTransport(device))
+    bridge.heartbeat()
+    bridge.wait(40)
+    bridge.battery_sim(p.BattSim(use_host_rest=False, cells=4, resistance_mohm=40))
+    plan = build_feed(load_log(sitl_fixture), max_seconds=3.0, gps_fault=False)
+    half = len(plan.samples) // 2
+    for index, (_t, sample) in enumerate(plan.samples):
+        if index == half:
+            device.sim_stop_pressed = True
+        bridge.send(p.MSG_REPLAY_SAMPLE, sample)
+        bridge.wait(20)
+    assert device.replay_stopped == 1 and device.replay_refusals >= half - 2
+    assert device.latched_frames > 50 and not device.replay_active()
+    _assert_parity(device, tmp_path)
+
+
+def test_firmware_core_matches_mock_device_under_fuzz(tmp_path):
+    device = parity.fuzz_device(6000, seed=20260101)
     assert device.parser.crc_errors > 20 and device.parser.frames_ok > 1000
+    # The run must reach the SIM STOP cases, or the property check proves nothing.
+    assert device.replay_stopped >= 3 and device.replay_refusals >= 10 and device.latched_frames >= 500
     _assert_parity(device, tmp_path)

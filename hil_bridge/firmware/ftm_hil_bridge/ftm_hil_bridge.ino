@@ -15,9 +15,9 @@
  * on a PC. This file only does hardware I/O.
  *
  * Safety behaviour:
- *   - SIM STOP (D2 to GND) latches at once: every injection is dropped, new injections are
- *     refused with ACK DENIED, the red LED stays on. Only CLEAR_FAULTS with the button
- *     released unlatches it.
+ *   - SIM STOP (D2 to GND) latches at once: every injection and the replay source are
+ *     dropped, new injections and replay samples are refused with ACK DENIED, the red LED
+ *     stays on. Only CLEAR_FAULTS with the button released unlatches it.
  *   - Host watchdog: 1500 ms without a valid frame drops every injection and the replay
  *     source. The red LED blinks until the host is back.
  *   - The servo output on D10 is held at the safe angle and is never commanded.

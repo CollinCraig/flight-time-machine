@@ -355,3 +355,142 @@ def test_diff_card_html_and_json(baseline, tmp_path):
     passing = diffcard.build(diff.compare(baseline, copy.deepcopy(baseline)))
     check_offline(passing)
     assert "PASS" in passing and "all 5 graded gates passed" in passing
+
+
+# ---- fail closed: no data, NaN and infinity can never give PASS ---------------------------------------
+def _truncated(sitl_fixture, tmp_path, fraction: float):
+    """The first part of the fixture log, cut on a record boundary: a flight that was cut short."""
+    data = sitl_fixture.read_bytes()
+    path = tmp_path / f"cut_{int(fraction * 100)}.bin"
+    path.write_bytes(data[:data.index(b"\xa3\x95", int(len(data) * fraction))])
+    return path
+
+
+@pytest.mark.parametrize("fraction", [0.05, 0.15, 0.30, 0.60])
+def test_a_truncated_candidate_log_never_passes(baseline, sitl_fixture, tmp_path, fraction):
+    """Cut short, a log is either unusable (an error) or fails the gates it has no data for. Never PASS."""
+    try:
+        side = diff.load_side(_truncated(sitl_fixture, tmp_path, fraction))
+        card = diff.compare(baseline, side)
+    except diff.DiffError as error:
+        assert fraction == 0.05, f"{fraction}: {error}"        # only the shortest cut has nothing to grade
+        return
+    assert card["verdict"] == "FAIL" and card["no_data_gates"]
+    assert all(gate["status"] == "FAIL" and gate["reason"].startswith("no data")
+               for gate in card["gates"] if gate["no_data"])
+    try:
+        relaxed = diff.compare(baseline, side, allow_na=True, require_graded=5)["verdict"]
+    except diff.DiffError:
+        relaxed = "ERROR"
+    assert relaxed != "PASS"                                    # even with NA allowed, five gates must be graded
+
+
+def test_missing_candidate_data_fails_closed(baseline):
+    # Nothing to grade at all is an error, whatever the options: there is no verdict to give.
+    empty = dict(copy.deepcopy(baseline), metrics={})
+    for options in ({}, {"allow_na": True}, {"allow_na": True, "require_graded": 1}):
+        with pytest.raises(diff.DiffError, match="0 graded gates"):
+            diff.compare(baseline, empty, **options)
+    # One gate with data: the four without fail, unless NA is allowed and one graded gate is enough.
+    partial = dict(copy.deepcopy(baseline), metrics={"landing": baseline["metrics"]["landing"]})
+    card = diff.compare(baseline, partial)
+    assert card["verdict"] == "FAIL" and card["graded"] == 5 and len(card["no_data_gates"]) == 4
+    assert card["summary"].startswith("4 of 5 gates failed") and "no data" in card["summary"]
+    assert set(card["groups"].values()) == {"FAIL", "NA", "PASS"}
+    assert diff.compare(baseline, partial, allow_na=True)["verdict"] == "PASS"
+    allowed = diff.compare(baseline, partial, allow_na=True, require_graded=2)
+    assert allowed["verdict"] == "NO_DATA" and allowed["graded"] == 1 and allowed["required_graded"] == 2
+    assert "1 of 6 gates could be graded" in allowed["summary"]
+    document = diffcard.build(allowed)
+    check_offline(document)
+    assert "NO DATA" in document
+    # A healthy pair grades five gates (no fault window), so asking for six is NO_DATA, not PASS.
+    assert diff.compare(baseline, copy.deepcopy(baseline), require_graded=5)["verdict"] == "PASS"
+    assert diff.compare(baseline, copy.deepcopy(baseline), require_graded=6)["verdict"] == "NO_DATA"
+    for bad in (0, 7, -1):
+        with pytest.raises(diff.DiffError, match="must be graded"):
+            diff.compare(baseline, copy.deepcopy(baseline), require_graded=bad)
+    with pytest.raises(diff.DiffError, match="no metrics"):
+        diff.compare(baseline, dict(copy.deepcopy(baseline), metrics=None))
+    # A recovery that never happened is a graded failure even when nothing else was measured.
+    crashed = dict(copy.deepcopy(baseline), metrics={"fault_recovery": {"available": True, "recovered": False}})
+    assert diff.compare(baseline, crashed, allow_na=True)["verdict"] == "FAIL"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), "0.1", True, None, [0.1]])
+def test_non_finite_candidate_values_fail_closed(baseline, value):
+    candidate = copy.deepcopy(baseline)
+    candidate["metrics"]["tracking"]["alt_overshoot_m"] = value
+    card = diff.compare(baseline, candidate)
+    gate = next(g for g in card["gates"] if g["gate"] == "alt_overshoot_m")
+    assert card["verdict"] == "FAIL" and gate["status"] == "FAIL" and gate["no_data"] and gate["candidate"] is None
+    json.dumps(card, allow_nan=False)                           # the card itself stays strict JSON
+    # A baseline without a finite value cannot hide a regression: the absolute limit still applies.
+    broken_base = copy.deepcopy(baseline)
+    broken_base["metrics"]["tracking"]["alt_overshoot_m"] = value
+    assert diff.compare(broken_base, copy.deepcopy(baseline))["verdict"] == "PASS"
+    worse = copy.deepcopy(baseline)
+    worse["metrics"]["tracking"]["alt_overshoot_m"] = 250.0
+    assert diff.compare(broken_base, worse)["verdict"] == "FAIL"
+
+
+def test_optional_gates_and_recovery_without_a_time(baseline):
+    candidate = copy.deepcopy(baseline)
+    del candidate["metrics"]["landing"]["cep50_cm"]
+    assert diff.compare(baseline, candidate)["verdict"] == "FAIL"
+    gates = diff.load_gates(None, {"landing_cep_cm": {"optional": True}})
+    card = diff.compare(baseline, candidate, gates)
+    gate = next(g for g in card["gates"] if g["gate"] == "landing_cep_cm")
+    assert card["verdict"] == "PASS" and gate["status"] == "NA" and card["graded"] == 4
+    candidate["metrics"]["landing"]["cep50_cm"] = 900.0         # optional only covers missing data
+    assert diff.compare(baseline, candidate, gates)["verdict"] == "FAIL"
+    recovered = _regressed(baseline)
+    recovered["metrics"]["fault_recovery"].update(recovery_time_s=float("nan"))
+    gate = next(g for g in diff.compare(baseline, recovered)["gates"] if g["gate"] == "recovery_time_s")
+    assert gate["status"] == "FAIL" and gate["no_data"]
+
+
+@pytest.mark.parametrize("text, match", [
+    ("alt_overshoot_m: {max: .nan}\n", r"invalid alt_overshoot_m\.max"),
+    ("alt_overshoot_m: {max: .inf}\n", r"invalid alt_overshoot_m\.max"),
+    ("alt_overshoot_m: {max_increase: -.inf}\n", r"invalid alt_overshoot_m\.max_increase"),
+    ("alt_overshoot_m: {max: wide}\n", r"invalid alt_overshoot_m\.max"),
+    ("alt_overshoot_m: {max: true}\n", r"invalid alt_overshoot_m\.max"),
+    ("alt_overshoot_m: {max: null}\n", r"invalid alt_overshoot_m\.max"),
+    ("alt_overshoot_m: 5\n", "invalid alt_overshoot_m"),
+    ("alt_overshoot_m: {maximum: 5}\n", "invalid alt_overshoot_m"),
+    ("alt_overshoot_m: {optional: 1}\n", r"invalid alt_overshoot_m\.optional"),
+    ("alt_overshoot_m: {optional: yes, max: .nan}\n", r"invalid alt_overshoot_m\.max"),
+    ("- alt_overshoot_m\n", "one mapping"),
+])
+def test_gate_files_reject_limits_that_cannot_fail(tmp_path, baseline, text, match):
+    path = tmp_path / "gates.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(diff.DiffError, match=match):
+        diff.load_gates(path)
+    as_json = tmp_path / "gates.json"
+    as_json.write_text('{"alt_overshoot_m": {"max": NaN}}', encoding="utf-8")
+    with pytest.raises(diff.DiffError, match=r"invalid alt_overshoot_m\.max"):
+        diff.load_gates(as_json)
+    optional = tmp_path / "optional.yaml"
+    optional.write_text("landing_cep_cm: {optional: true}\n", encoding="utf-8")
+    assert diff.load_gates(optional)["landing_cep_cm"] == {"max": 100.0, "max_increase": 50.0, "optional": True}
+    with pytest.raises(diff.DiffError, match="finite number"):
+        diff.load_gates(None, {"alt_overshoot_m": {"max": float("nan")}})
+    # A limit that reaches the comparison some other way is still refused there.
+    gates = copy.deepcopy(diff.DEFAULT_GATES)
+    gates["alt_overshoot_m"]["max"] = float("nan")
+    with pytest.raises(diff.DiffError, match="finite number"):
+        diff.compare(baseline, copy.deepcopy(baseline), gates)
+
+
+def test_incomplete_scorecards_are_refused(tmp_path, baseline):
+    for name, data, match in (("no_metrics", {k: v for k, v in baseline.items() if k != "metrics"}, "metrics"),
+                              ("null_metrics", dict(baseline, metrics=None), "metrics"),
+                              ("empty_metrics", dict(baseline, metrics={}), "metrics"),
+                              ("no_log", {k: v for k, v in baseline.items() if k != "log"}, "log"),
+                              ("a_list", [1, 2], "scorecard")):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(diff.DiffError, match=match):
+            diff.load_side(path)

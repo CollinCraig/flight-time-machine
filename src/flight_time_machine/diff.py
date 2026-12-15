@@ -12,6 +12,11 @@ Landing CEP        CEP50 of the touchdowns
 
 Each gate has an absolute limit on the candidate (``max``) and, where it makes sense, a
 limit on how much worse than the baseline the candidate may be (``max_increase``).
+
+The verdict fails closed. A gate whose candidate value is missing or not a finite number
+fails (unless the gate is ``optional`` or ``allow_na`` is set), a limit that is not a finite
+number is rejected, and a comparison in which too few gates were graded is ``NO_DATA``,
+never ``PASS``.
 """
 from __future__ import annotations
 
@@ -29,6 +34,8 @@ from .scorecard import AnalyzeOptions, analyze_file, file_sha256
 
 SCHEMA = "ftm.diff/1"
 PASS, FAIL, NA = "PASS", "FAIL", "NA"
+NO_DATA = "NO_DATA"      # a verdict only: too few gates could be graded
+LIMIT_KEYS = ("max", "max_increase")
 
 DEFAULT_GATES: dict[str, dict] = {
     "ekf_max_innovation_ratio": {"max": 1.0, "max_increase": 0.5},
@@ -85,6 +92,31 @@ class DiffError(ValueError):
     """The two inputs cannot be compared."""
 
 
+def _finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _checked_limits(name: str, limits, source: str) -> dict:
+    """One gate's settings, validated. A limit that is not a finite number can never fail, so it is refused."""
+    if name not in GATE_INFO:
+        raise DiffError(f"unknown gate {name!r} in {source}: choose from {', '.join(GATE_INFO)}")
+    if not isinstance(limits, dict):
+        raise DiffError(f"gate {name} in {source} must be a mapping such as {{max: 1.0}}")
+    out = {}
+    for key, value in limits.items():
+        if key in LIMIT_KEYS:
+            if not _finite(value):
+                raise DiffError(f"gate {name} in {source}: {key} must be a finite number, got {value!r}")
+            out[key] = float(value)
+        elif key == "optional":
+            if not isinstance(value, bool):
+                raise DiffError(f"gate {name} in {source}: optional must be true or false, got {value!r}")
+            out[key] = value
+        else:
+            raise DiffError(f"gate {name} in {source}: unknown setting {key!r} (use max, max_increase, optional)")
+    return out
+
+
 def load_gates(path: str | Path | None, overrides: dict | None = None) -> dict:
     gates = copy.deepcopy(DEFAULT_GATES)
     if path:
@@ -96,17 +128,23 @@ def load_gates(path: str | Path | None, overrides: dict | None = None) -> dict:
         for name, limits in data.items():
             if name not in GATE_INFO:
                 raise DiffError(f"unknown gate {name!r}: choose from {', '.join(GATE_INFO)}")
-            if not isinstance(limits, dict) or not limits or limits.keys() - {"max", "max_increase"}:
+            if not isinstance(limits, dict) or not limits or limits.keys() - {*LIMIT_KEYS, "optional"}:
                 raise DiffError(f"{path.name}: invalid {name}")
             for key, value in limits.items():
                 try:
+                    if key == "optional":
+                        if not isinstance(value, bool):
+                            raise ValueError
+                        gates[name][key] = value
+                        continue
                     if isinstance(value, bool):
                         raise ValueError
                     gates[name][key] = _finite_float(value)
                 except (TypeError, ValueError, OverflowError):
                     raise DiffError(f"{path.name}: invalid {name}.{key}") from None
     for name, limits in (overrides or {}).items():
-        gates[name].update(limits)
+        checked = _checked_limits(name, limits, "the gate overrides")
+        gates[name].update(checked)
     return gates
 
 
@@ -170,7 +208,8 @@ def _batch_key(baseline: Path, options: AnalyzeOptions, gates_path):
     return astuple(options), [(p, file_sha256(p) if p.is_file() else None) for p in paths]
 
 
-def compare_many(baseline, candidates, options: AnalyzeOptions, gates_path=None):
+def compare_many(baseline, candidates, options: AnalyzeOptions, gates_path=None, *, allow_na: bool = False,
+                 require_graded: int | None = None):
     """Yield cards in input order. Only this iterator holds the previous baseline."""
     baseline = Path(baseline)
     previous = None
@@ -183,7 +222,7 @@ def compare_many(baseline, candidates, options: AnalyzeOptions, gates_path=None)
         if key != _batch_key(baseline, options, gates_path):
             raise DiffError("baseline or comparison settings changed during analysis, retry with stable inputs")
         previous = key
-        yield compare(base, side, gates)
+        yield compare(base, side, gates, allow_na=allow_na, require_graded=require_graded)
 
 
 def _value(scorecard: dict, path: tuple):
@@ -194,17 +233,23 @@ def _value(scorecard: dict, path: tuple):
         if not isinstance(node, dict):
             return None
         node = node.get(key)
-    return node if isinstance(node, (int, float)) and not isinstance(node, bool) else None
+    return node if _finite(node) else None      # NaN and infinity are no measurement
 
 
-def evaluate_gate(name: str, limits: dict, baseline: dict, candidate: dict) -> dict:
+def evaluate_gate(name: str, limits: dict, baseline: dict, candidate: dict, *, allow_na: bool = False) -> dict:
+    """Grade one gate. ``no_data`` marks a gate that had no finite candidate value to grade."""
     group, label, unit, path = GATE_INFO[name]
+    for key in LIMIT_KEYS:
+        if limits.get(key) is not None and not _finite(limits[key]):
+            raise DiffError(f"gate {name}: {key} must be a finite number, got {limits[key]!r}")
     base, cand = _value(baseline, path), _value(candidate, path)
     result = {"gate": name, "group": group, "label": label, "unit": unit, "baseline": base, "candidate": cand,
               "delta": round(cand - base, 4) if base is not None and cand is not None else None,
-              "max": limits.get("max"), "max_increase": limits.get("max_increase"), "status": PASS, "reason": ""}
+              "max": limits.get("max"), "max_increase": limits.get("max_increase"), "status": PASS, "reason": "",
+              "no_data": False}
     if name == "recovery_time_s":
-        recovery = candidate.get("metrics", {}).get("fault_recovery", {})
+        recovery = candidate.get("metrics", {}).get("fault_recovery")
+        recovery = recovery if isinstance(recovery, dict) else {}
         if not recovery.get("available"):
             result.update(status=NA, reason="the candidate has no fault window, so there is nothing to recover from")
             return result
@@ -212,12 +257,17 @@ def evaluate_gate(name: str, limits: dict, baseline: dict, candidate: dict) -> d
             result.update(status=FAIL, reason="the vehicle did not recover before touchdown")
             return result
     if cand is None:
-        result.update(status=NA, reason="the candidate log does not have this measurement")
+        if allow_na or limits.get("optional"):
+            result.update(status=NA, no_data=True, reason="the candidate log does not have this measurement")
+        else:
+            result.update(status=FAIL, no_data=True,
+                          reason="no data: the candidate has no finite value for this measurement")
         return result
     reasons = []
-    if limits.get("max") is not None and cand > limits["max"]:
+    # Written as "not within" so that a value that cannot be compared can never pass.
+    if limits.get("max") is not None and not cand <= limits["max"]:
         reasons.append(f"candidate {cand:g} {unit} is above the limit {limits['max']:g} {unit}")
-    if limits.get("max_increase") is not None and base is not None and cand - base > limits["max_increase"]:
+    if limits.get("max_increase") is not None and base is not None and not cand - base <= limits["max_increase"]:
         reasons.append(f"candidate is {cand - base:g} {unit} worse than the baseline "
                        f"(allowed {limits['max_increase']:g} {unit})")
     if reasons:
@@ -243,21 +293,46 @@ def _side_summary(scorecard: dict) -> dict:
     }
 
 
-def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
-    """Build the diff card from two scorecards."""
+def compare(baseline: dict, candidate: dict, gates: dict | None = None, *, allow_na: bool = False,
+            require_graded: int | None = None) -> dict:
+    """Build the diff card from two scorecards.
+
+    A candidate in which no gate has data cannot be compared at all: that is an error
+    (``DiffError``), not a verdict. Otherwise the verdict is ``FAIL`` when a gate fails,
+    ``NO_DATA`` when fewer than ``require_graded`` gates could be graded (default: at least
+    one), and ``PASS`` only otherwise. Without ``allow_na`` a gate with no candidate data
+    fails, so a candidate that lost part of its data never passes.
+    """
     _log_file(baseline, "baseline")
     candidate_file = _log_file(candidate, "candidate")
     gates = gates or copy.deepcopy(DEFAULT_GATES)
-    results = [evaluate_gate(name, gates[name], baseline, candidate) for name in GATE_INFO]
+    required = 1 if require_graded is None else int(require_graded)
+    if not 1 <= required <= len(GATE_INFO):
+        raise DiffError(f"the number of gates that must be graded is 1 to {len(GATE_INFO)}, got {require_graded}")
+    for side, name in ((baseline, "baseline"), (candidate, "candidate")):
+        if not isinstance(side.get("metrics"), dict):
+            raise DiffError(f"the {name} scorecard has no metrics")
+    results = [evaluate_gate(name, gates[name], baseline, candidate, allow_na=allow_na) for name in GATE_INFO]
     groups = {}
     for group in GROUPS:
         members = [r for r in results if r["group"] == group]
         graded = [r["status"] for r in members if r["status"] != NA]
         groups[group] = FAIL if FAIL in graded else PASS if graded else NA
     failed = [r for r in results if r["status"] == FAIL]
-    graded_count = sum(r["status"] != NA for r in results)
-    if not graded_count:
-        raise DiffError(f"{candidate_file}: 0 graded gates")
+    graded = len([r for r in results if r["status"] != NA])
+    missing = [r["gate"] for r in results if r["no_data"]]
+    if not any(r["status"] != NA and not r["no_data"] for r in results):
+        raise DiffError(f"{candidate_file}: 0 graded gates")     # nothing was measured: not a verdict, an error
+    if failed:
+        verdict = FAIL
+        summary = (f"{len(failed)} of {graded} gates failed: "
+                   + "; ".join(f"{r['label']} ({r['reason']})" for r in failed))
+    elif graded < required:
+        verdict = NO_DATA
+        summary = (f"no verdict: {graded} of {len(results)} gates could be graded and at least {required} "
+                   f"{'is' if required == 1 else 'are'} required")
+    else:
+        verdict, summary = PASS, f"all {graded} graded gates passed"
     rows = []
     for label, unit, digits, path in COMPARED:
         base, cand = _value(baseline, path), _value(candidate, path)
@@ -266,10 +341,11 @@ def compare(baseline: dict, candidate: dict, gates: dict | None = None) -> dict:
     return {
         "schema": SCHEMA,
         "generator": {"name": "flight-time-machine", "version": __version__},
-        "verdict": FAIL if failed else PASS,
-        "summary": (f"{len(failed)} of {graded_count} gates failed: "
-                    + "; ".join(f"{r['label']} ({r['reason']})" for r in failed)) if failed else
-                   f"all {graded_count} graded gates passed",
+        "verdict": verdict,
+        "summary": summary,
+        "graded": graded,
+        "required_graded": required,
+        "no_data_gates": missing,
         "groups": groups,
         "gates": results,
         "gate_limits": gates,

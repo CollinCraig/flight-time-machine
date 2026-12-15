@@ -16,14 +16,27 @@ python -m pip install -e ".[dev]"
 ftm --help
 ftm analyze tests/fixtures/sitl_hover.bin --battery-profile lipo-4s
 ftm hil selftest
+ftm selftest --json
 pytest -v -k "not sitl_e2e"
 ```
+
+## For scripts and agents
+
+- Exit status: 0 every check passed, 1 a check failed (a regression gate failed or could not be
+  graded, a self-test step failed, a HIL feed was not clean), 2 an error, 130 interrupted.
+- `--json` on any command prints exactly one JSON object on stdout (schema `ftm.result/1`):
+  `schema`, `version`, `command`, `ok`, `exit_code`, `verdict`, `data`, `error`. Text for people
+  goes to stderr. `ok` is true only when `exit_code` is 0; `error.code` is a stable identifier.
+- `ftm diff` fails closed: unusable input (zero gradable gates, invalid gate limits, non-finite
+  JSON) is an error with exit 2; in a usable candidate a gate with no finite value fails (exit 1);
+  with `--require-graded N`, too few graded gates is `NO_DATA`, never `PASS`.
+- `ftm selftest --json` is a fast offline check with one row per check id.
 
 ## Code, docs and fixtures
 
 - `README.md` documents CLI commands, scorecards, SITL replay, fault profiles, regression gates and batch diffs.
 - `hil_bridge/README.md` documents the UNO R4 WiFi shield wiring, binary wire protocol, safety behavior and bench bring-up checks.
-- `src/flight_time_machine/cli.py` defines the `ftm` commands (`analyze`, `replay`, `inject`, `diff`, `diff-batch`, `plan`, `trim`, `profiles`, `hil`).
+- `src/flight_time_machine/cli.py` defines the `ftm` commands (`analyze`, `replay`, `inject`, `diff`, `diff-batch`, `plan`, `trim`, `profiles`, `selftest`, `hil`).
 - `src/flight_time_machine/ingest/` reads ArduPilot `.bin`, PX4 `.ulg` and companion JSONL timelines. `metrics/`, `profiles.py` and `scorecard.py` grade each flight.
 - `src/flight_time_machine/diff.py` evaluates regression gates and batch candidate comparisons; `report/` renders self-contained offline HTML/SVG reports.
 - `src/flight_time_machine/replay/` runs missions and fault profiles in headless ArduCopter SITL.
@@ -37,7 +50,9 @@ pytest -v -k "not sitl_e2e"
 GitHub Actions runs `pytest -v -k "not sitl_e2e"` on Ubuntu with Python 3.12
 and `gcc` (`.github/workflows/ci.yml`). It exercises both log formats, batch
 and single diffs, repository hygiene checks, and byte-for-byte parity between
-the compiled C99 firmware core and the Python mock. Tests that need previously
+the compiled C99 firmware core and the Python mock. A second job builds that
+core with AddressSanitizer and UndefinedBehaviorSanitizer and repeats the
+comparison, including 6000 random operations. Tests that need previously
 generated logs in `runs/` skip on a fresh checkout.
 
 For live simulator tests, set `FTM_ARDUCOPTER_BIN` to a local ArduCopter SITL

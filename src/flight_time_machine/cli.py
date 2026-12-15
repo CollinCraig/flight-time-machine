@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from . import __version__
 
 EXIT_OK, EXIT_GATE, EXIT_ERROR = 0, 1, 2
+RESULT_SCHEMA = "ftm.result/1"
 
 EPILOG = """examples:
   ftm analyze flight.bin --json-out scorecard.json --html-out report.html --battery-profile lipo-4s
@@ -20,13 +21,91 @@ EPILOG = """examples:
   ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out "diff-{index}.json"
   ftm replay --baseline runs/nominal.bin --candidate runs/gps_dropout.bin --html-out diff.html
   ftm hil selftest
+  ftm selftest --json
+
+exit status:
+  0  success: the command ran and every check it makes passed
+  1  a check failed: a regression gate failed or could not be graded, ftm analyze --strict graded
+     the flight FAIL, a self-test step failed, or a HIL feed was not clean
+  2  an error: bad arguments, an unreadable input, a simulator or serial failure
+  130 interrupted
+
+--json (any command) prints exactly one JSON object on stdout, schema ftm.result/1:
+  {"schema", "version", "command", "ok", "exit_code", "verdict", "data", "error"}
+ok is true only when exit_code is 0. The text a person reads goes to stderr instead.
 
 The simulator path comes from --arducopter-bin or the FTM_ARDUCOPTER_BIN environment variable.
 """
 
 
+class _Run:
+    """What one invocation produced: where its text goes and the result an agent reads."""
+
+    def __init__(self, json_mode: bool = False):
+        self.json_mode = json_mode
+        self.stdout_lost = False
+        self.command = None
+        self.verdict = None
+        self.data: dict = {}
+        self.error = None
+
+
+_RUN = _Run()
+
+
+def _lose_stdout() -> None:
+    """The reader closed our output (``ftm ... | head``). Stop writing, but keep working:
+    the command still finishes, so its exit status still tells the truth."""
+    _RUN.stdout_lost = True
+    try:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")   # keeps the interpreter's exit flush quiet
+    except OSError:
+        pass
+
+
 def say(text: str = "") -> None:
-    print(text, flush=True)
+    """Text for a person. With --json it goes to stderr, so stdout holds the result object only."""
+    if _RUN.json_mode:
+        try:
+            print(text, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        return
+    if _RUN.stdout_lost:
+        return
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        _lose_stdout()
+
+
+def _finish(code: int, verdict: str | None = None, error_code: str | None = None, message: str = "") -> int:
+    """Record the verdict (and why the command is not exit 0) and return the exit status."""
+    _RUN.verdict = verdict if verdict is not None else _RUN.verdict
+    if code != EXIT_OK and error_code:
+        _RUN.error = {"code": error_code, "message": message}
+    return code
+
+
+def _envelope(code: int) -> dict:
+    from .scorecard import sanitize
+    return sanitize({"schema": RESULT_SCHEMA, "version": __version__, "command": _RUN.command,
+                     "ok": code == EXIT_OK, "exit_code": code, "verdict": _RUN.verdict,
+                     "data": _RUN.data or None, "error": _RUN.error})
+
+
+def _emit_result(code: int) -> None:
+    try:
+        print(json.dumps(_envelope(code), allow_nan=False, default=str), flush=True)
+    except (OSError, ValueError):
+        _lose_stdout()
+
+
+def _positive(text: str) -> float:
+    value = float(text)
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a number above zero, got {text}")
+    return value
 
 
 # ---- shared option groups ---------------------------------------------------------------------------
@@ -64,7 +143,12 @@ def _add_gate_options(parser: argparse.ArgumentParser, *, batch=False) -> None:
     suffix = " (include {index} for the 1-based candidate number)" if batch else ""
     group.add_argument("--json-out", metavar="FILE", help="write the diff card as JSON" + suffix)
     group.add_argument("--html-out", metavar="FILE", help="write the diff card as one offline HTML file" + suffix)
-    group.add_argument("--report-only", action="store_true", help="exit 0 even when a gate fails")
+    group.add_argument("--report-only", action="store_true",
+                       help="exit 0 even when a gate fails or nothing could be graded")
+    group.add_argument("--allow-na", action="store_true",
+                       help="a gate with no candidate data is skipped (NA) instead of failing")
+    group.add_argument("--require-graded", type=int, metavar="N",
+                       help="the verdict is NO_DATA, never PASS, when fewer than N gates were graded (default: 1)")
 
 
 def _analyze_options(args) -> "AnalyzeOptions":
@@ -119,13 +203,18 @@ def cmd_analyze(args) -> int:
     analysis = analyze_file(args.log, _analyze_options(args))
     scorecard = analysis.scorecard
     _print_scorecard(scorecard)
+    files = _RUN.data.setdefault("files", {})
     if args.json_out:
-        say(f"scorecard: {write_json(scorecard, args.json_out)}")
+        files["json"] = str(write_json(scorecard, args.json_out))
+        say(f"scorecard: {files['json']}")
     if args.html_out:
-        say(f"report:    {flight_report.write(analysis, args.html_out)}")
-    if args.strict and scorecard["status"] == "FAIL":
-        return EXIT_GATE
-    return EXIT_OK
+        files["html"] = str(flight_report.write(analysis, args.html_out))
+        say(f"report:    {files['html']}")
+    _RUN.data["scorecard"] = {key: value for key, value in scorecard.items() if key != "series"}
+    # An agent reads the exit status, so with --json a FAIL grade is never exit 0.
+    if (args.strict or _RUN.json_mode) and scorecard["status"] == "FAIL":
+        return _finish(EXIT_GATE, "FAIL", "flight_failed", f"the flight graded FAIL (score {scorecard['score']})")
+    return _finish(EXIT_OK, scorecard["status"])
 
 
 # ---- replay, inject, diff ---------------------------------------------------------------------------
@@ -163,6 +252,8 @@ def _fly(args, plan, fault, out: Path) -> dict:
     say(f"log:        {out} ({record.get('log_bytes', 0):,} bytes), outcome {record['outcome']}, "
         f"{record.get('wall_s', 0):.0f} s wall time")
     say(f"run record: {run_record_path(out)}")
+    _RUN.data["run"] = {"log": str(out), "run_record": str(run_record_path(out)), "outcome": record["outcome"],
+                        "log_bytes": record.get("log_bytes", 0), "cleanup": cleanup}
     say(f"cleanup:    simulator {'terminated' if cleanup.get('terminated') else 'killed' if cleanup.get('killed') else 'gone'}"
         f", orphan processes: {'YES' if cleanup.get('orphans_after') else 'none'}")
     if record["outcome"] != "landed":
@@ -174,13 +265,33 @@ def _diff(args, baseline: str, candidate: str) -> int:
     from . import diff
     options = _analyze_options(args)
     gates = diff.load_gates(args.gates)
-    card = diff.compare(diff.load_side(baseline, options), diff.load_side(candidate, options), gates)
-    return _report_diff(card, args.json_out, args.html_out, args.report_only)
+    card = diff.compare(diff.load_side(baseline, options), diff.load_side(candidate, options), gates,
+                        allow_na=args.allow_na, require_graded=args.require_graded)
+    code, files = _report_diff(card, args.json_out, args.html_out, args.report_only)
+    _RUN.data.update(card=_card_data(card), files=files)
+    return _finish_diff(code, [card])
 
 
-def _report_diff(card, json_out, html_out, report_only) -> int:
+def _card_data(card: dict) -> dict:
+    """The diff card for the result object: everything but the chart series (use --json-out for those)."""
+    return {key: value for key, value in card.items() if key != "series"}
+
+
+def _finish_diff(code: int, cards: list) -> int:
+    verdicts = [card["verdict"] for card in cards]
+    worst = next((v for v in ("FAIL", "NO_DATA") if v in verdicts), "PASS")
+    summary = next((card["summary"] for card in cards if card["verdict"] == worst), "")
+    _RUN.verdict = worst
+    if worst != "PASS":      # also recorded with --report-only, where the exit status stays 0
+        _RUN.error = {"code": "gate_failed" if worst == "FAIL" else "no_data", "message": summary}
+    return code
+
+
+def _report_diff(card, json_out, html_out, report_only) -> tuple[int, dict]:
+    """Print one card, write its files, and return (exit status, files written). Only PASS is exit 0."""
     from . import diff
     from .report import diffcard
+    files = {}
     say(f"baseline:  {card['baseline']['file']}  ({card['baseline']['status']}, score {card['baseline']['score']})")
     say(f"candidate: {card['candidate']['file']}  ({card['candidate']['status']}, score {card['candidate']['score']})")
     say()
@@ -194,10 +305,12 @@ def _report_diff(card, json_out, html_out, report_only) -> int:
     say()
     say(f"verdict: {card['verdict']}  ({card['summary']})")
     if json_out:
-        say(f"diff card: {diff.write_json(card, json_out)}")
+        files["json"] = str(diff.write_json(card, json_out))
+        say(f"diff card: {files['json']}")
     if html_out:
-        say(f"diff card: {diffcard.write(card, html_out)}")
-    return EXIT_GATE if card["verdict"] == "FAIL" and not report_only else EXIT_OK
+        files["html"] = str(diffcard.write(card, html_out))
+        say(f"diff card: {files['html']}")
+    return (EXIT_OK if card["verdict"] == "PASS" or report_only else EXIT_GATE), files
 
 
 def cmd_replay(args) -> int:
@@ -323,20 +436,28 @@ def _batch_outputs(args):
 def cmd_diff_batch(args) -> int:
     from . import diff
     outputs = list(_batch_outputs(args))
-    cards = diff.compare_many(args.baseline, args.candidates, _analyze_options(args), args.gates)
-    status = EXIT_OK
+    cards = diff.compare_many(args.baseline, args.candidates, _analyze_options(args), args.gates,
+                              allow_na=args.allow_na, require_graded=args.require_graded)
+    status, seen = EXIT_OK, []
+    results = _RUN.data.setdefault("cards", [])
     for card, (json_out, html_out) in zip(cards, outputs, strict=True):
-        status = max(status, _report_diff(card, json_out, html_out, args.report_only))
-    return status
+        code, files = _report_diff(card, json_out, html_out, args.report_only)
+        status = max(status, code)
+        seen.append(card)
+        results.append({"card": _card_data(card), "files": files})
+        _finish_diff(status, seen)       # kept current, so an error in a later candidate still reports these
+    return _finish_diff(status, seen)
 
 
 def cmd_plan(args) -> int:
     from .ingest import load_log
     from .replay.mission import plan_from_log
     plan = plan_from_log(load_log(args.log))
+    _RUN.data["plan"] = plan.as_dict()
     if args.out:
-        say(f"plan: {plan.save(args.out)} ({len(plan.waypoints)} targets, {plan.source})")
-    else:
+        _RUN.data["files"] = {"plan": str(plan.save(args.out))}
+        say(f"plan: {_RUN.data['files']['plan']} ({len(plan.waypoints)} targets, {plan.source})")
+    elif not _RUN.json_mode:
         say(json.dumps(plan.as_dict(), indent=2))
     return EXIT_OK
 
@@ -347,6 +468,7 @@ def cmd_trim(args) -> int:
     biggest = ", ".join(f"{name} {size / 1e6:.2f} MB" for name, size in list(result["dropped"].items())[:4])
     say(f"{args.out}: {result['bytes_out']:,} bytes (from {result['bytes_in']:,}); "
         f"dropped {len(result['dropped'])} record types" + (f", largest: {biggest}" if biggest else ""))
+    _RUN.data.update(trim=result, files={"log": str(args.out)})
     return EXIT_OK
 
 
@@ -366,7 +488,24 @@ def cmd_profiles(args) -> int:
     say("battery profiles (ftm analyze --battery-profile NAME):")
     for name, profile in BATTERY_PROFILES.items():
         say(f"  {name:<24} {profile.description}")
+    _RUN.data.update(
+        fault_profiles=[{"name": n, "description": faults.PRESETS[n]["description"]} for n in faults.preset_names()],
+        missions=[{"name": n, "takeoff_alt_m": mission.PRESETS[n]["takeoff_alt_m"],
+                   "targets": len(mission.PRESETS[n]["waypoints"])} for n in mission.preset_names()],
+        battery_profiles=[{"name": n, "description": profile.description} for n, profile in BATTERY_PROFILES.items()])
     return EXIT_OK
+
+
+def cmd_selftest(args) -> int:
+    from .selfcheck import run_checks
+    rows = run_checks(firmware=not args.skip_firmware, log=say, require_firmware=args.require_firmware)
+    failed = [row["id"] for row in rows if row["status"] == "fail"]
+    skipped = [row["id"] for row in rows if row["status"] == "skip"]
+    say(f"selftest: {len(rows) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped")
+    _RUN.data["checks"] = rows
+    if failed:
+        return _finish(EXIT_GATE, "FAIL", "selftest_failed", "failed checks: " + ", ".join(failed))
+    return _finish(EXIT_OK, "PASS")
 
 
 # ---- hil --------------------------------------------------------------------------------------------
@@ -374,6 +513,7 @@ def _open_bridge(args):
     from .hil import HilBridge, LoopbackTransport, SerialTransport
     transport = SerialTransport(args.port) if args.port else LoopbackTransport()
     say(f"bridge: {transport.label}")
+    _RUN.data["transport"] = transport.label
     return HilBridge(transport)
 
 
@@ -386,7 +526,11 @@ def cmd_hil_selftest(args) -> int:
         bridge.close()
     failed = [row for row in rows if not row["ok"]]
     say(f"selftest: {len(rows) - len(failed)} of {len(rows)} steps passed")
-    return EXIT_GATE if failed else EXIT_OK
+    _RUN.data["steps"] = rows
+    if failed:
+        return _finish(EXIT_GATE, "FAIL", "selftest_failed",
+                       "failed steps: " + ", ".join(row["step"] for row in failed))
+    return _finish(EXIT_OK, "PASS")
 
 
 def cmd_hil_feed(args) -> int:
@@ -397,6 +541,8 @@ def cmd_hil_feed(args) -> int:
                       fault_window=tuple(args.fault_window) if args.fault_window else None)
     say(f"stream: {plan.source}, {plan.duration_ms / 1000:.1f} s, {len(plan.commands)} scheduled commands")
     say(f"stream sha256: {plan.digest()}")
+    _RUN.data["stream"] = {"source": plan.source, "stream_ms": plan.duration_ms, "samples": len(plan.samples),
+                           "commands": len(plan.commands), "stream_sha256": plan.digest()}
     if args.dry_run:
         return EXIT_OK
     bridge = _open_bridge(args)
@@ -415,12 +561,23 @@ def cmd_hil_feed(args) -> int:
         f"{result['device_crc_errors']}, sequence gaps {result['device_seq_gaps']}; host saw "
         f"{result['imu_states_received']} IMU_STATE frames, {result['clip_count']} clipped samples, "
         f"{len(result['events'])} fault events")
+    say(f"commands: {result['commands_sent']} sent, {result['commands_acked']} accepted, "
+        f"{result['commands_denied']} refused, {result['commands_unacked']} unanswered; "
+        f"{result['samples_refused']} replay samples refused")
+    _RUN.data["feed"] = result
     if args.json_out:
         Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json_out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        _RUN.data["files"] = {"json": str(args.json_out)}
         say(f"result: {args.json_out}")
-    clean = result["device_crc_errors"] == 0 and result["host_crc_errors"] == 0 and result["device_seq_gaps"] == 0
-    return EXIT_OK if clean else EXIT_GATE
+    if result["clean"]:
+        return _finish(EXIT_OK, "PASS")
+    problems = [f"{result[key]} {label}" for key, label in (
+        ("commands_denied", "commands refused by the device"), ("commands_unacked", "commands not acknowledged"),
+        ("samples_refused", "replay samples refused"), ("device_crc_errors", "CRC errors at the device"),
+        ("host_crc_errors", "CRC errors at the host"), ("device_seq_gaps", "sequence gaps")) if result[key]]
+    say("feed: NOT CLEAN (" + ", ".join(problems) + ")")
+    return _finish(EXIT_GATE, "FAIL", "feed_not_clean", ", ".join(problems))
 
 
 def cmd_hil_monitor(args) -> int:
@@ -439,6 +596,9 @@ def cmd_hil_monitor(args) -> int:
                                             (protocol.ST_WATCHDOG, "watchdog"), (protocol.ST_REPLAY, "replay"),
                                             (protocol.ST_GPS_FAULT, "gps-fault"), (protocol.ST_BATT_SIM, "batt-sim"),
                                             (protocol.ST_IMU_INJECT, "imu-inject")) if status.flags & bit]
+            _RUN.data.setdefault("samples", []).append(
+                {"t_ms": elapsed, "accel_mg": list(imu.accel_mg), "gyro_ddps": list(imu.gyro_ddps),
+                 "batt_mv": status.batt_mv, "flags": names, "host_crc_errors": bridge.parser.crc_errors})
             say(f"  accel {imu.accel_mg} mg  gyro {imu.gyro_ddps} x0.1 dps  pack {status.batt_mv} mV  "
                 f"[{' '.join(names)}]  crc errors {bridge.parser.crc_errors}")
     finally:
@@ -447,13 +607,25 @@ def cmd_hil_monitor(args) -> int:
 
 
 # ---- parser -----------------------------------------------------------------------------------------
+class _Parser(argparse.ArgumentParser):
+    """Usage errors keep argparse's text and exit status 2; with --json they also give a result object."""
+
+    def error(self, message):
+        if _RUN.json_mode:
+            _RUN.error = {"code": "usage", "message": message}
+            _emit_result(EXIT_ERROR)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="ftm", description="Flight Time-Machine: post-flight health scorecards, repeatable ArduCopter SITL replay "
                                 "with fault injection, regression diff cards, and an UNO R4 serial fault-injection target.",
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"flight-time-machine {__version__}")
     parser.add_argument("--debug", action="store_true", help="show a full traceback when a command fails")
+    parser.add_argument("--json", action="store_true",
+                        help="print one JSON result object on stdout (schema ftm.result/1); text goes to stderr")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = commands.add_parser("analyze", help="score one flight log (ArduPilot .bin or PX4 .ulg)")
@@ -526,6 +698,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = commands.add_parser("profiles", help="list fault profiles, missions and battery profiles")
     p.set_defaults(run=cmd_profiles)
 
+    p = commands.add_parser("selftest", help="fast offline check of this installation: the mock HIL bridge, the "
+                                             "fail-closed gates and, with a C compiler, the firmware core")
+    p.add_argument("--skip-firmware", action="store_true",
+                   help="do not compile the C99 firmware core for the differential check")
+    p.add_argument("--require-firmware", action="store_true",
+                   help="fail, instead of skipping, when the firmware check cannot run (for CI)")
+    p.set_defaults(run=cmd_selftest)
+
     hil = commands.add_parser("hil", help="Arduino UNO R4 HIL serial bridge")
     hil_commands = hil.add_subparsers(dest="hil_command", required=True, metavar="HIL_COMMAND")
     port_help = "serial port of the bridge, for example COM5 or /dev/ttyACM0 (default: the built-in mock device)"
@@ -537,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = hil_commands.add_parser("feed", help="stream a recorded flight to the bridge")
     p.add_argument("log", help="flight log to replay")
     p.add_argument("--port", metavar="PORT", help=port_help)
-    p.add_argument("--rate", type=float, default=50.0, help="replay samples per second (default: 50)")
+    p.add_argument("--rate", type=_positive, default=50.0, help="replay samples per second (default: 50)")
     p.add_argument("--max-seconds", type=float, metavar="SECONDS", help="stop after this much of the flight")
     p.add_argument("--fault-window", nargs=2, type=float, metavar=("START", "END"),
                    help="fault window in log seconds (default: the one recorded in the log)")
@@ -554,42 +734,67 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", metavar="PORT", help=port_help)
     p.add_argument("--seconds", type=float, default=5.0, help="how long to listen (default: 5)")
     p.set_defaults(run=cmd_hil_monitor)
+
+    def leaves(node):
+        groups = [a for a in node._actions if isinstance(a, argparse._SubParsersAction)]
+        if not groups:
+            yield node
+        for group in groups:
+            for child in dict.fromkeys(group.choices.values()):
+                yield from leaves(child)
+    for leaf in leaves(parser):      # --json works before or after the command name
+        leaf.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                          help="print one JSON result object on stdout; text goes to stderr")
     return parser
 
 
-def _stdout_is_closed() -> bool:
-    """True when the program reading our output has closed the pipe. Output is then discarded quietly."""
-    try:
-        sys.stdout.flush()
-        return False
-    except (OSError, ValueError):
-        try:
-            sys.stdout = open(os.devnull, "w", encoding="utf-8")   # keeps the interpreter's exit flush quiet
-        except OSError:
-            pass
-        return True
+def _error_code(error: BaseException) -> str:
+    from .hil import BridgeError
+    if isinstance(error, FileNotFoundError):
+        return "not_found"
+    if isinstance(error, BridgeError):
+        return "bridge_error"
+    if isinstance(error, OSError):
+        return "io_error"
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return "bad_input"
+    return "runtime_error"
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _RUN
     for stream in (sys.stdout, sys.stderr):   # log text can hold bytes the console code page cannot print
         if hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(errors="replace")
             except (ValueError, OSError):
                 pass
+    argv = list(sys.argv[1:] if argv is None else argv)
+    _RUN = _Run(json_mode="--json" in argv)    # known before parsing, so a usage error is reported the same way
     args = build_parser().parse_args(argv)
+    _RUN.json_mode = bool(args.json)
+    _RUN.command = " ".join(filter(None, (args.command, getattr(args, "hil_command", None))))
     try:
-        return args.run(args)
+        code = args.run(args)
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
-        return 130
+        code, _RUN.error = 130, {"code": "interrupted", "message": "interrupted"}
+        _complain("interrupted")
     except Exception as error:  # one clean line for the user; the traceback is noise for a CLI
-        if isinstance(error, OSError) and _stdout_is_closed():
-            return EXIT_OK     # the reader went away (ftm ... | head): not an error
+        # A closed stdout never lands here (say() absorbs it), and no failure is ever reported as success.
         if getattr(args, "debug", False):
             raise
-        print(f"ftm: error: {error}", file=sys.stderr)
-        return EXIT_ERROR
+        code, _RUN.error = EXIT_ERROR, {"code": _error_code(error), "message": str(error)}
+        _complain(f"ftm: error: {error}")
+    if _RUN.json_mode:
+        _emit_result(code)
+    return code
+
+
+def _complain(text: str) -> None:
+    try:
+        print(text, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
 
 
 if __name__ == "__main__":

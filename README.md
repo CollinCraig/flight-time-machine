@@ -124,10 +124,44 @@ a failsafe.
 | `ftm trim LOG --out SMALL.bin` | Shrink an ArduPilot `.bin` log to the records the analysis reads. |
 | `ftm profiles` | List built-in fault profiles, missions and battery profiles. |
 | `ftm hil selftest`, `feed`, `monitor` | Exercise or drive the HIL bridge (mock device by default, `--port` for a board). |
+| `ftm selftest` | Fast offline check of the installation: mock bridge, fail-closed gates, and the C99 core when a compiler is present. |
 
-Exit status: `0` success, `1` a regression gate failed (or `ftm analyze --strict` graded `FAIL`,
-or `ftm hil selftest` / `feed` saw a failed step, CRC error or sequence gap), `2` an error, `130`
-interrupted. Errors are one line on stderr; add `--debug` for the traceback.
+Exit status:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The command ran and every check it makes passed. |
+| 1 | A check failed: a regression gate failed or could not be graded, `ftm analyze --strict` graded the flight FAIL, a self-test step failed, or a HIL feed was not clean. |
+| 2 | An error: bad arguments, an unreadable input, a simulator or serial failure. |
+| 130 | Interrupted. |
+
+Errors are one line on stderr; add `--debug` for the traceback. The exit status does not depend
+on who reads the output: when the reader closes the pipe early (`ftm diff a b | head -1`) the
+command still finishes and returns the same status.
+
+### JSON results for scripts and agents
+
+Every command takes `--json`, before or after the command name. Stdout then holds exactly one
+JSON object on one line, and the text for people goes to stderr:
+
+```
+$ ftm diff runs/nominal.bin runs/gps_dropout.bin --json
+{"schema": "ftm.result/1", "version": "0.2.0", "command": "diff", "ok": false, "exit_code": 1,
+ "verdict": "FAIL", "data": {"card": {...}, "files": {}}, "error": {"code": "gate_failed", "message": "..."}}
+```
+
+`ok` is true only when `exit_code` is 0. `verdict` is `PASS`, `FAIL` or `NO_DATA` for a diff,
+the flight status for `analyze`, and `PASS` or `FAIL` for the self-tests and `hil feed`. `error`
+is null on success; otherwise `error.code` is one of `gate_failed`, `no_data`, `flight_failed`,
+`selftest_failed`, `feed_not_clean`, `usage`, `not_found`, `bad_input`, `io_error`,
+`bridge_error`, `runtime_error` or `interrupted`. With `--json`, `ftm analyze` exits 1 when the
+flight grades FAIL, as with `--strict`. `data` leaves out the chart series; `--json-out` writes
+the complete scorecard or diff card.
+
+`ftm selftest --json` runs in a few seconds with no hardware, simulator or log, and reports one
+row per check with a stable id (`protocol.frames`, `hil.loopback`, `hil.sim_stop_replay`,
+`hil.feed_refusal`, `diff.fail_closed`, `firmware.parity`). The firmware check is skipped when
+there is no C compiler or no repository checkout; `--require-firmware` makes that a failure.
 
 ## The scorecard
 
@@ -315,12 +349,23 @@ exists, a limit on how much worse than the baseline it may be (`max_increase`).
 | Landing CEP | `landing_cep_cm` | max 100 cm, increase 50 cm |
 
 `--gates FILE` overrides the defaults ([examples/gates/strict.yaml](examples/gates/strict.yaml)).
-A gate with no data on the candidate side is `NA`, not a pass; a candidate with zero gradable
-gates fails with exit `2` (even with `--report-only`), as do unknown or invalid gate keys,
-non-object or non-finite JSON, and logs with no usable measurements. `--json-out` writes the card
-(schema `ftm.diff/1`); `--html-out` writes one offline page with the verdict, gate table,
-side-by-side metric table and overlaid charts of both flights. `--report-only` keeps exit status
-at `0` for pipelines that should not stop on a gate failure.
+`--json-out` writes the card (schema `ftm.diff/1`); `--html-out` writes one offline page with the
+verdict, gate table, side-by-side metric table and overlaid charts of both flights.
+`--report-only` keeps exit status at `0` for pipelines that should not stop on a gate failure.
+
+The comparison fails closed. Only `PASS` gives exit status `0`:
+
+- **Unusable input is an error, exit `2`**, even with `--report-only`: a candidate with zero
+  gradable gates, unknown or invalid gate keys, a gate limit that is not a finite number
+  (`.nan`, `.inf`, text), non-object or non-finite JSON, and logs with no usable measurements.
+- **Missing data in a usable candidate fails the gate, exit `1`.** When some gates have data and
+  others do not (a log that was cut short, a flight that never landed), each gate without a
+  finite candidate value fails with the reason `no data`. The recovery gate is the one
+  exception: it is `NA` when the candidate has no fault window, because there is nothing to
+  recover from.
+- `--allow-na` turns missing data into `NA` for every gate, and `optional: true` in the gates
+  file does so for one gate. `--require-graded N` then sets how many gates must still be graded:
+  with fewer, the verdict is `NO_DATA` (exit `1`), never `PASS`.
 
 To check a parameter file or firmware change under the same fault, fly that fault against both
 configurations and diff the two faulted logs:
@@ -376,9 +421,14 @@ stream sha256: 1ac4a388d6a8337a746ffa1c95f23ebc11987576ba94dee81833738e06686cc7
 bridge: loopback (mock device)
   500 of 500 frames
 sent 500 frames; device accepted 524, CRC errors 0, sequence gaps 0; host saw 510 IMU_STATE frames, 443 clipped samples, 0 fault events
+commands: 0 sent, 0 accepted, 0 refused, 0 unanswered; 0 replay samples refused
 ```
 
 (`device accepted 524` includes the 500 replay samples plus heartbeats and control frames.)
+A feed is clean, and exits 0, only when the link had no CRC errors or sequence gaps and the
+device accepted every scheduled command and every replay sample. A board with SIM STOP latched
+refuses the stream, and the feed exits 1.
+
 Wiring, packet format and bench bring-up safety checks are in
 [hil_bridge/README.md](hil_bridge/README.md).
 
@@ -436,10 +486,14 @@ simulator runs.
 | ArduPilot parsing on a tracked SITL flight (`tests/fixtures/sitl_hover.bin`) | nothing |
 | PX4 parsing on a synthetic `.ulg` built by the tests | nothing |
 | HIL protocol, CRC and loopback | nothing |
-| HIL firmware parity (C99 core against the Python mock) | a C compiler (`cc`, `gcc`, `clang`, or `gcc` in WSL); skipped without one |
+| HIL firmware parity (C99 core against the Python mock) | a C compiler (`cc`, `gcc`, `clang`, or `gcc` in WSL); skipped without one, or failed when `FTM_REQUIRE_COMPILER` is set |
 | Live simulator runs (`-m sitl`) | `FTM_ARDUCOPTER_BIN`; skipped without it |
 | Checks on `runs/nominal.bin` and `runs/gps_dropout.bin` | those two files; skipped until you produce them |
 | Repository hygiene (no personal paths, addresses or secrets in tracked files) | nothing |
+
+`FTM_HARNESS_SANITIZE=1` builds the C harness
+with AddressSanitizer and UndefinedBehaviorSanitizer for the parity tests; CI runs them that way
+in a second job.
 
 ## Layout
 
@@ -453,7 +507,8 @@ src/flight_time_machine/
   replay/           SITL process control, MAVLink vehicle, mission plans, faults, link impairment, runner
   diff.py           regression gates, batch comparison and the diff card document
   report/           offline HTML pages and inline SVG charts
-  hil/              HIL protocol, bridge, replay feeder, mock device, self-test
+  hil/              HIL protocol, bridge, replay feeder, mock device, self-test, firmware parity
+  selfcheck.py      the offline checks behind ftm selftest
 hil_bridge/         Arduino sketch, C99 core, PC test harness, wiring and protocol docs
 examples/           mission, fault, gate and threshold files, a companion timeline
 tests/              test suite and the tracked SITL log

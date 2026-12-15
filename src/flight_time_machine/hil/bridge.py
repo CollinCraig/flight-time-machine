@@ -121,15 +121,24 @@ class HilBridge:
         self.keep_imu_log = False
         self._acks: dict[tuple[int, int], p.Ack] = {}
         self.acks_seen = 0
+        # Acknowledgement results of frames sent with ``send(..., watch=True)``: (type, seq) -> result or None.
+        self.watched: dict[tuple[int, int], int | None] = {}
+        self.refused_by_type: dict[int, int] = {}     # message type -> acknowledgements that were not OK
         self._last_heartbeat_ms = -10 ** 9
         self.host_state = 0
 
     # ---- transmit ------------------------------------------------------------------------------
-    def send(self, msg_type: int, payload=b"", time_ms: int | None = None) -> int:
-        """Send one frame. ``payload`` is bytes or a payload dataclass. Returns the sequence number used."""
+    def send(self, msg_type: int, payload=b"", time_ms: int | None = None, watch: bool = False) -> int:
+        """Send one frame. ``payload`` is bytes or a payload dataclass. Returns the sequence number used.
+
+        With ``watch`` the acknowledgement is recorded in ``watched`` when it arrives, so a
+        stream can keep its timing and still learn whether each command was accepted.
+        """
         raw = payload if isinstance(payload, (bytes, bytearray)) else payload.pack()
         seq = self.seq
         self.seq = (self.seq + 1) & 0xFFFF
+        if watch:
+            self.watched[(msg_type, seq)] = None
         stamp = self.transport.clock_ms() if time_ms is None else time_ms
         self.transport.write(p.encode_frame(msg_type, seq, stamp, bytes(raw)))
         self.stats.tx_frames += 1
@@ -149,8 +158,14 @@ class HilBridge:
             except p.ProtocolError:
                 continue
             if frame.type == p.MSG_ACK:
-                self._acks[(payload.acked_type, payload.acked_seq)] = payload
+                key = (payload.acked_type, payload.acked_seq)
                 self.acks_seen += 1
+                if key in self.watched:
+                    self.watched[key] = payload.result
+                    continue
+                if not payload.ok:
+                    self.refused_by_type[payload.acked_type] = self.refused_by_type.get(payload.acked_type, 0) + 1
+                self._acks[key] = payload
                 if len(self._acks) > 64:   # acknowledgements nobody waited for
                     del self._acks[next(iter(self._acks))]
             elif frame.type == p.MSG_STATUS:

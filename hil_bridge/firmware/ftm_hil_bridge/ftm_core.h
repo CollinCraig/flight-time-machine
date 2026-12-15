@@ -10,7 +10,7 @@
 #include "ftm_protocol.h"
 
 #define FTM_FW_MAJOR 1u
-#define FTM_FW_MINOR 0u
+#define FTM_FW_MINOR 1u
 #define FTM_TX_QUEUE_FRAMES 16u
 #define FTM_TX_SLOT_BYTES 32u    /* the longest device frame is IMU_STATE: 11 + 16 + 2 = 29 bytes */
 
@@ -128,9 +128,11 @@ static inline uint8_t ftm_core_replay_active(const ftm_core_t *core) {
   return (uint8_t)(core->replay_on && (uint32_t)(core->now_ms - core->replay_ms) <= FTM_REPLAY_TIMEOUT_MS);
 }
 
+/* Drop everything the host put in place of the hardware: injections and the replay source. */
 static inline void ftm_core_clear_injections(ftm_core_t *core) {
   core->inject_on = 0;
   core->batt_on = 0;
+  core->replay_on = 0;
   if (core->gps_mode != FTM_GPS_OK) {
     core->gps_mode = FTM_GPS_OK;
     core->gps_timed = 0;
@@ -214,6 +216,10 @@ static inline void ftm_core_handle(ftm_core_t *core, const ftm_frame_t *frame) {
     return;
   }
   if (frame->type == FTM_MSG_REPLAY_SAMPLE) {
+    if (core->sim_stop_latched) {
+      ftm_core_ack(core, frame, FTM_ACK_DENIED);   /* SIM STOP also stops the replay source */
+      return;
+    }
     for (i = 0; i < 3; ++i) {
       core->replay_accel_mg[i] = ftm_get_i16(frame->payload + 2u * i);
       core->replay_gyro_ddps[i] = ftm_get_i16(frame->payload + 6u + 2u * i);
@@ -374,7 +380,6 @@ static inline uint8_t ftm_core_tick(ftm_core_t *core, uint32_t now_ms, uint8_t *
       && (uint32_t)(now_ms - core->last_host_ms) > FTM_WATCHDOG_MS) {
     core->watchdog_expired = 1;
     ftm_core_clear_injections(core);
-    core->replay_on = 0;
     ftm_core_event(core, FTM_EV_WATCHDOG, 0);
   }
   if (core->gps_mode != FTM_GPS_OK && core->gps_timed && (int32_t)(now_ms - core->gps_until_ms) >= 0) {

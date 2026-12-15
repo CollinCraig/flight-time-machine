@@ -4,6 +4,9 @@
  * with the Python model (flight_time_machine.hil.device.MockDevice).
  *
  * Build:  cc -std=c99 -Wall -Wextra -O1 -I ../ftm_hil_bridge -o ftm_core_harness ftm_core_harness.c
+ * Add -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer to
+ * run it under AddressSanitizer and UndefinedBehaviorSanitizer (the tests do, with
+ * FTM_HARNESS_SANITIZE=1).
  *
  * Script lines:
  *   R <hex>                       bytes received from the host

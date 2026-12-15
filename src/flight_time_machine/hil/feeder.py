@@ -112,13 +112,20 @@ def build_feed(log: FlightLog, rate_hz: float = 50.0, flight: Flight | None = No
 
 
 def run_feed(bridge: HilBridge, plan: FeedPlan, progress=None) -> dict:
-    """Play a feed plan through a bridge at its own pace and report what the device did with it."""
+    """Play a feed plan through a bridge at its own pace and report what the device did with it.
+
+    Every scheduled command is checked against its acknowledgement. The result is ``clean``
+    only when the link had no errors and the device accepted every command and every sample:
+    a device that refuses the stream (SIM STOP latched, for example) is never reported clean.
+    """
     bridge.host_state = 1
     bridge.heartbeat()
     bridge.wait(50)
     start_ms = bridge.transport.clock_ms()
     items = plan.items()
     sent = commands = 0
+    bridge.watched.clear()
+    refused_before = dict(bridge.refused_by_type)
     clip_start = bridge.last_imu.clip_count if bridge.last_imu else 0
     for stream_ms, kind, payload in items:
         due = start_ms + stream_ms
@@ -126,16 +133,27 @@ def run_feed(bridge: HilBridge, plan: FeedPlan, progress=None) -> dict:
             bridge.wait(min(5, due - bridge.transport.clock_ms()))
         # Frames carry the stream time and the bridge's own sequence counter, so the device
         # sees one unbroken sequence across samples, commands and heartbeats.
-        bridge.send(kind, payload if payload is not None else b"", time_ms=stream_ms)
+        is_command = kind != p.MSG_REPLAY_SAMPLE
+        bridge.send(kind, payload if payload is not None else b"", time_ms=stream_ms, watch=is_command)
         sent += 1
-        commands += kind != p.MSG_REPLAY_SAMPLE
+        commands += is_command
         if progress and sent % 500 == 0:
             progress(sent, len(items))
     bridge.wait(120)
     status = bridge.request_status()
     bridge.host_state = 0
+    results = list(bridge.watched.values())
+    bridge.watched.clear()
+    acked = sum(1 for result in results if result == p.ACK_OK)
+    unacked = sum(1 for result in results if result is None)
+    denied = len(results) - acked - unacked
+    samples_refused = (bridge.refused_by_type.get(p.MSG_REPLAY_SAMPLE, 0)
+                       - refused_before.get(p.MSG_REPLAY_SAMPLE, 0))
+    link_clean = (status.rx_crc_errors == 0 and bridge.parser.crc_errors == 0 and status.rx_seq_gaps == 0)
     return {
-        "frames_sent": sent, "commands_sent": commands, "commands_acked": bridge.acks_seen,
+        "clean": link_clean and denied == 0 and unacked == 0 and samples_refused == 0,
+        "frames_sent": sent, "commands_sent": commands, "commands_acked": acked,
+        "commands_denied": denied, "commands_unacked": unacked, "samples_refused": samples_refused,
         "stream_ms": plan.duration_ms, "stream_sha256": plan.digest(),
         "source": plan.source, "transport": getattr(bridge.transport, "label", ""),
         "device_rx_ok": status.rx_ok, "device_crc_errors": status.rx_crc_errors,
