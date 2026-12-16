@@ -5,6 +5,7 @@ import contextlib
 import io
 import math
 import os
+import struct
 import sys
 from collections import defaultdict
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ from pathlib import Path
 from pymavlink import DFReader, mavutil
 
 from ..guards import log_text
-from .model import Event, FlightLog, make_stream
+from .model import DAMAGE_NOTE, Event, FlightLog, make_stream
 
 # AP_Logger LogErrorSubsystem values that matter for a health verdict.
 ERR_SUBSYSTEMS = {
@@ -42,20 +43,89 @@ class DamagedLogError(ValueError):
     """The log cannot be read safely: a record that does not advance, or too many bytes that are not records."""
 
 
-class _ProgressReader(DFReader.DFReader_binary):
-    """``DFReader_binary`` that refuses a record which does not move the read position forward.
+SHORT_FMT = "damaged log: a FMT record declares a message shorter than its 3-byte header"
 
-    pymavlink trusts the Length a FMT record declares. A Length under the 3-byte record header
-    moves the read position back onto the same record, and the reader then loops forever: a
-    181-byte file used to hang ``ftm analyze``, ``trim``, ``diff`` and ``plan``.
+
+class _Retry(Exception):
+    """pymavlink skipping a record it could not decode, raised where it would call itself again."""
+
+
+class _CheckedFormats(dict):
+    """The reader's format table. A definition with a Length under the 3-byte header is refused as it is added.
+
+    Every path that learns a format stores it here: the legacy indexer, the fast (Cython) indexer's
+    FMT pass and ``_parse_next``. So no indexer can step by a Length under 3, whether or not the
+    format string decodes. ``_parse_next`` catches errors while it adds a FMT, so the refusal is
+    also kept in ``damage`` and raised again there.
+
+    A type defined again with another name, Length or format string is kept in ``redefined``:
+    the index of such a type mixes records of both layouts, so none of them is counted as valid.
     """
 
+    damage: str | None = None
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.redefined: set[int] = set()
+
+    def __setitem__(self, mtype, fmt):
+        length = getattr(fmt, "len", None)
+        if not isinstance(length, int) or length < 3:
+            self.damage = SHORT_FMT
+            raise DamagedLogError(SHORT_FMT)
+        old = self.get(mtype)
+        if old is not None and (old.name, old.len, old.format) != (fmt.name, fmt.len, fmt.format):
+            self.redefined.add(mtype)
+        super().__setitem__(mtype, fmt)
+
+
+class _ProgressReader(DFReader.DFReader_binary):
+    """``DFReader_binary`` that refuses a short FMT definition and any read that does not move forward.
+
+    pymavlink trusts the Length a FMT record declares. A Length under the 3-byte record header
+    moves the read position back onto the same record, or (legacy indexer) adds 0 to it, and the
+    reader then loops forever: a 181-byte file used to hang ``ftm analyze``, ``trim``, ``diff`` and
+    ``plan``, and a 185-byte one whose short type has the format "I" still hung the legacy indexer.
+
+    pymavlink also retries after a record it cannot decode by calling ``_parse_next`` again, one
+    stack frame per bad record, so a run of them ended in a RecursionError. Here every retry is a
+    step of a loop that must move the read position forward.
+    """
+
+    _parsing = False
+
+    @property
+    def formats(self):
+        return self._formats
+
+    @formats.setter
+    def formats(self, table):
+        self._formats = table if isinstance(table, _CheckedFormats) else _CheckedFormats(table)
+
     def _parse_next(self):
-        before = self.offset
-        message = super()._parse_next()
-        if message is not None and (self.offset <= before or message.fmt.len < 3):
-            raise DamagedLogError("damaged log: a FMT record declares a message shorter than its 3-byte header")
-        return message
+        if self._parsing:            # pymavlink retrying after a bad record: let the loop below do it
+            raise _Retry
+        self._parsing = True
+        try:
+            while True:
+                before = self.offset
+                try:
+                    message = super()._parse_next()
+                except _Retry:
+                    message = None
+                    retry = True
+                else:
+                    retry = False
+                if self._formats.damage:
+                    raise DamagedLogError(self._formats.damage)
+                if message is not None and message.fmt.len < 3:
+                    raise DamagedLogError(SHORT_FMT)
+                if (retry or message is not None) and self.offset <= before:
+                    raise DamagedLogError("damaged log: a record does not move the read position forward")
+                if not retry:
+                    return message
+        finally:
+            self._parsing = False
 
 
 def _open(path: Path):
@@ -106,16 +176,54 @@ def _stderr_fd_silenced():
 
 
 def _unparsed_bytes(reader) -> int:
-    """Bytes of the file that the index does not cover with a record of a known format."""
+    """Bytes of the file that are not a record pymavlink decodes.
+
+    The index lists every record that starts with the header and a known type. A record of a
+    type whose FMT Length does not match its format string never decodes (pymavlink skips it),
+    a type defined twice with different layouts cannot be trusted, and a record cut off by the
+    end of the file is not a record either: none of them is covered.
+    """
     index, size = getattr(reader, "offsets", None), getattr(reader, "data_len", None)
     if not isinstance(index, list) or not isinstance(size, int):
         return 0          # not a pymavlink reader (a test double): nothing to measure
+    redefined = getattr(reader.formats, "redefined", ())
     covered = 0
     for mtype, offsets in enumerate(index):
         fmt = reader.formats.get(mtype)
-        if offsets and fmt is not None:
-            covered += len(offsets) * max(int(fmt.len), 0)
+        if not offsets or fmt is None or mtype in redefined or not _decodes(fmt):
+            continue
+        whole = len(offsets)
+        while whole and offsets[whole - 1] + fmt.len > size:     # the offsets of a type are in file order
+            whole -= 1
+        covered += whole * fmt.len
     return max(0, size - covered)
+
+
+def _decodes(fmt) -> bool:
+    """Whether a record of this format can be unpacked: its body is exactly as long as its format string."""
+    try:
+        return int(fmt.len) - 3 == struct.calcsize(fmt.msg_struct)
+    except (struct.error, TypeError, ValueError):
+        return False
+
+
+def _records(reader, type=None):
+    """The reader's records in order. A record that does not end after the previous one is an error.
+
+    After a record it cannot decode, pymavlink scans on to the next record, while the index
+    still points at that one: a type the analysis reads would be read twice.
+    """
+    last = -1
+    while True:
+        msg = reader.recv_match(type=type)
+        if msg is None:
+            return
+        offset = getattr(reader, "offset", None)
+        if isinstance(offset, int):
+            if offset <= last:     # e.g. a record pymavlink cannot decode sent it back to one it had read
+                raise DamagedLogError("damaged log: the reader went back to a record it had already read")
+            last = offset
+        yield msg
 
 
 def _f(msg, name, default=math.nan):
@@ -139,7 +247,7 @@ def load(path: str | Path) -> FlightLog:
         log = _read_flight(path, reader)
     unparsed = reader.unparsed_bytes
     if unparsed:
-        log.notes.append(f"{unparsed:,} bytes of the log are not valid records and were skipped")
+        log.notes.append(f"{unparsed:,} {DAMAGE_NOTE} and were skipped")
     return log
 
 
@@ -176,10 +284,7 @@ def _read_flight(path: Path, reader) -> FlightLog:
     armed = None
     ekf_kind = None  # "XKF" (EKF3) wins over "NKF" (EKF2) when both are logged
 
-    while True:
-        msg = reader.recv_match(type=WANTED)
-        if msg is None:
-            break
+    for msg in _records(reader, WANTED):
         kind = msg.get_type()
         t = _f(msg, "TimeUS", 0.0) / 1e6
 
@@ -327,17 +432,15 @@ def trim(path: str | Path, out: str | Path, keep: list[str] | None = None) -> di
 
     Records are copied byte for byte, so the result is still a normal DataFlash log; it is
     just smaller (simulator and ESC telemetry records are often most of a file). Returns
-    the byte counts and the record types that were dropped.
+    the byte counts, the record types that were dropped and ``unparsed_bytes``: the bytes of
+    the input that are not records, so not copied.
     """
     path, out = Path(path), Path(out)
     wanted = set(keep or WANTED) | set(FORMAT_RECORDS)
     kept = bytearray()
     dropped: dict[str, int] = defaultdict(int)
     with _reader(path) as reader:
-        while True:
-            msg = reader.recv_match()
-            if msg is None:
-                break
+        for msg in _records(reader):
             kind = msg.get_type()
             raw = msg.get_msgbuf()
             if kind in wanted:
@@ -347,4 +450,5 @@ def trim(path: str | Path, out: str | Path, keep: list[str] | None = None) -> di
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(kept))
     return {"bytes_in": path.stat().st_size, "bytes_out": len(kept),
-            "dropped": dict(sorted(dropped.items(), key=lambda item: -item[1]))}
+            "dropped": dict(sorted(dropped.items(), key=lambda item: -item[1])),
+            "unparsed_bytes": int(getattr(reader, "unparsed_bytes", 0) or 0)}

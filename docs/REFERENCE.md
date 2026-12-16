@@ -431,11 +431,14 @@ Wiring, packet format and bench bring-up safety checks are in
 Logs, scorecards and run records often come from someone else, including in CI. `ftm` treats
 them as untrusted:
 
-- **Damaged logs.** A record that does not advance the reader (a FMT record with a Length under
-  its 3-byte header) is an error, so a damaged file cannot hang the parser. When more than
-  1 percent of an ArduPilot log (and more than 528 bytes) is not valid records, the log is
-  refused; less than that is skipped, with one note in the scorecard. pymavlink's per-byte
-  warnings are silenced.
+- **Damaged logs.** A FMT record with a Length under its 3-byte header is an error as soon as
+  it is read, and so is any read that does not move forward, so a damaged file cannot hang the
+  parser. Bytes that are not records include records that cannot decode (a Length that does
+  not match the format string, a type defined twice with different layouts, a record cut off
+  at the end). When more than 1 percent of an ArduPilot log (and more than 528 bytes) is not
+  valid records, the log is refused; less than that is skipped, with one note in the scorecard
+  and a `damage:` line from `analyze`, `diff`, `trim` and `plan`. pymavlink's per-byte warnings
+  are silenced.
 - **Time span.** A log whose timestamps cover more than 24 hours of autopilot time is refused.
   Every resampled time axis is also capped (2,000,000 points for metrics, 50,000 replay targets,
   500,000 HIL feed samples), so one far-off timestamp cannot ask for gigabytes of memory.

@@ -30,6 +30,7 @@ import yaml
 
 from . import __version__
 from .guards import MAX_JSON_DEPTH, json_depth_exceeds, printable
+from .ingest.model import damage_notes
 from .scorecard import SCHEMA as SCORECARD_SCHEMA
 from .scorecard import AnalyzeOptions, analyze_file, file_sha256
 
@@ -326,6 +327,7 @@ def evaluate_gate(name: str, limits: dict, baseline: dict, candidate: dict, *, a
 def _side_summary(scorecard: dict) -> dict:
     return {
         "file": scorecard["log"]["file"], "sha256": scorecard["log"].get("sha256"),
+        "damage": damage_notes(scorecard["log"].get("notes")),
         "bytes": scorecard["log"].get("bytes"), "firmware": scorecard["log"].get("firmware"),
         "autopilot": scorecard["log"].get("autopilot"), "status": scorecard["status"], "score": scorecard["score"],
         "fault_window": scorecard.get("fault_window"), "flight": scorecard.get("flight"),

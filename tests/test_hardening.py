@@ -585,3 +585,157 @@ def test_pymavlink_output_never_reaches_json_stdout(capfd, tmp_path, sitl_fixtur
 def test_writing_a_scorecard_after_the_guard_still_works(tmp_path, sitl_analysis):
     path = write_json(sitl_analysis.scorecard, tmp_path / "scorecard.json")
     assert json.loads(path.read_text(encoding="utf-8"))["status"] in ("PASS", "WARN", "FAIL", "NA")
+
+
+# ---- Astra P1-A: a short FMT with a format string hung the legacy indexer at one offset ---------------
+def _short_fmt_with_format(path: Path, length: int) -> Path:
+    """FMT gives type 0x90 a Length under 3 and the format "I"; its record starts at offset 178 and never decodes."""
+    bad = dataflash.zero_length_fmt(path, length=length, fmt=b"I", body=bytes(4))
+    assert bad.stat().st_size == 185 and bad.read_bytes().index(b"\xa3\x95\x90") == 178
+    return bad
+
+
+@pytest.mark.parametrize("length", [0, 1, 2])
+@pytest.mark.parametrize("fast_index", ["1", "0"])
+def test_a_short_fmt_with_a_format_string_is_refused(tmp_path, length, fast_index):
+    # d3c5cd7 looped forever at offset 178 (legacy indexer, Length 0) or said "no flight data" (the rest)
+    bad = _short_fmt_with_format(tmp_path / f"fmt_I_len{length}.bin", length)
+    done = ftm("analyze", bad, env={"PYMAVLINK_FAST_INDEX": fast_index}, timeout=20)
+    err = done.stderr.decode("utf-8", "replace")
+    assert done.returncode == 2, err
+    assert "damaged log" in err and "shorter than its 3-byte header" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("command", ["trim", "diff", "plan"])
+def test_a_short_fmt_with_a_format_string_stops_every_log_command(tmp_path, sitl_fixture, command):
+    bad = _short_fmt_with_format(tmp_path / "fmt_I_len0.bin", 0)
+    argv = {"trim": ["trim", bad, "--out", tmp_path / "small.bin"], "diff": ["diff", sitl_fixture, bad],
+            "plan": ["plan", bad]}[command]
+    done = ftm(*argv, env={"PYMAVLINK_FAST_INDEX": "0"}, timeout=20)
+    assert done.returncode == 2
+    assert b"shorter than its 3-byte header" in done.stderr
+
+
+@pytest.mark.parametrize("fast_index", ["1", "0"])
+def test_a_short_fmt_definition_is_refused_on_every_reader_path(monkeypatch, tmp_path, fast_index):
+    """The definition is refused when it is added, so no path can index or step by a Length under 3."""
+    from flight_time_machine.ingest import ardupilot
+    monkeypatch.setenv("PYMAVLINK_FAST_INDEX", fast_index)
+    bad = _short_fmt_with_format(tmp_path / "fmt_I_len1.bin", 1)
+    with pytest.raises(ardupilot.DamagedLogError, match="fmt_I_len1.bin: damaged log: .*3-byte header"):
+        within(20, lambda: load_log(bad))
+    with pytest.raises(ardupilot.DamagedLogError, match="3-byte header"):
+        within(20, lambda: ardupilot.trim(bad, tmp_path / "small.bin"))
+
+
+# ---- Astra P1-B: records that never decode were counted as valid -------------------------------------
+def _record_offsets(path: Path) -> list[int]:
+    from pymavlink import DFReader
+    reader = DFReader.DFReader_binary(str(path), zero_time_base=False)
+    try:
+        return sorted(ofs for offsets in reader.offsets for ofs in offsets)
+    finally:
+        reader.close()
+
+
+def _undecodable_records(source: Path, path: Path, count: int, spread: bool = False, type_id: int = 0x9A) -> Path:
+    """The SITL log with a FMT giving a type Length 10 for "Q" (8 bytes) and ``count`` such 10-byte records.
+
+    The index lists every one of them, but no record of the type decodes, so pymavlink skips them all.
+    Type 0x9A is also defined later in the SITL log (RVOH, Length 21), which hid the bad definition;
+    the fixture never uses 0xD8. The records are one block, or with ``spread`` one in front of each of
+    ``count`` records of the second half.
+    """
+    data = source.read_bytes()
+    bad_type = dataflash.fmt_record(type_id, 10, b"BADL", b"Q", b"TimeUS")
+    record = dataflash.HEAD + bytes([type_id]) + bytes(7)
+    if not spread:
+        cut = data.index(dataflash.HEAD, len(data) // 2)
+        path.write_bytes(data[:cut] + bad_type + record * count + data[cut:])
+        return path
+    offsets = [ofs for ofs in _record_offsets(source) if ofs > len(data) // 2]
+    step = len(offsets) // count
+    cuts = offsets[::step][:count]
+    pieces, start = [data[:cuts[0]], bad_type], cuts[0]
+    for cut in cuts:
+        pieces += [data[start:cut], record]
+        start = cut
+    pieces.append(data[start:])
+    path.write_bytes(b"".join(pieces))
+    return path
+
+
+@pytest.mark.parametrize("spread", [True, False], ids=["spread", "block"])
+@pytest.mark.parametrize("command", ["analyze", "diff", "trim", "plan"])
+def test_8000_undecodable_bytes_are_refused_by_every_log_command(tmp_path, sitl_fixture, command, spread):
+    # d3c5cd7, spread: analyze --strict and diff gave PASS with no damage note, trim and plan exited 0.
+    # block: pymavlink retried each record by calling itself and died with a RecursionError.
+    damaged = _undecodable_records(sitl_fixture, tmp_path / "damaged.bin", 800, spread)
+    assert damaged.stat().st_size == 692_468
+    argv = {"analyze": ["analyze", damaged, "--strict", "--battery-profile", "lipo-4s"],
+            "diff": ["diff", sitl_fixture, damaged, "--battery-profile", "lipo-4s"],
+            "trim": ["trim", damaged, "--out", tmp_path / "small.bin"], "plan": ["plan", damaged]}[command]
+    done = ftm(*argv)
+    err = done.stderr.decode("utf-8", "replace")
+    assert done.returncode == 2, err
+    assert "damaged log: 8,000 of 692,468 bytes" in err and "Traceback" not in err
+    assert b"PASS" not in done.stdout
+    assert not (tmp_path / "small.bin").exists()
+
+
+@pytest.mark.parametrize("type_id", [0x9A, 0xD8], ids=["redefined", "unused"])
+@pytest.mark.parametrize("fast_index", ["1", "0"])
+def test_undecodable_records_are_measured_by_both_indexers(monkeypatch, tmp_path, sitl_fixture, fast_index, type_id):
+    from flight_time_machine.ingest import ardupilot
+    monkeypatch.setenv("PYMAVLINK_FAST_INDEX", fast_index)
+    for spread in (True, False):
+        refused = _undecodable_records(sitl_fixture, tmp_path / "refused.bin", 800, spread, type_id)
+        with pytest.raises(ardupilot.DamagedLogError, match="8,000 of 692,468 bytes"):
+            load_log(refused)
+    noted = _undecodable_records(sitl_fixture, tmp_path / "noted.bin", 3, type_id=type_id)
+    assert "30 bytes of the log are not valid records and were skipped" in load_log(noted).notes
+
+
+@pytest.mark.parametrize("fast_index", ["1", "0"])
+def test_an_undecodable_record_of_a_read_type_never_repeats_a_record(monkeypatch, tmp_path, sitl_fixture, fast_index):
+    """Three undecodable ERR records: pymavlink went on to the next record, the index read it again."""
+    from flight_time_machine.ingest import ardupilot
+    monkeypatch.setenv("PYMAVLINK_FAST_INDEX", fast_index)
+    data = sitl_fixture.read_bytes()
+    offsets = [ofs for ofs in _record_offsets(sitl_fixture) if ofs > len(data) // 2]
+    pieces, start = [], 0
+    for cut in offsets[::len(offsets) // 3][:3]:
+        pieces += [data[start:cut], dataflash.HEAD + b"\xd8" + bytes(7)]
+        start = cut
+    pieces.insert(1, dataflash.fmt_record(0xD8, 10, b"ERR", b"Q", b"TimeUS"))
+    damaged = tmp_path / "bad_err.bin"
+    damaged.write_bytes(b"".join(pieces) + data[start:])
+    with pytest.raises(ardupilot.DamagedLogError, match="went back to a record it had already read"):
+        load_log(damaged)
+
+
+def test_a_truncated_last_record_is_damage(tmp_path, sitl_fixture):
+    data = sitl_fixture.read_bytes()
+    cut = data.rindex(dataflash.HEAD)
+    truncated = tmp_path / "truncated.bin"
+    truncated.write_bytes(data[:cut + 5])                       # the last record keeps 5 of its bytes
+    assert "5 bytes of the log are not valid records and were skipped" in load_log(truncated).notes
+
+
+def test_a_little_undecodable_damage_is_shown_by_every_log_command(capsys, tmp_path, sitl_fixture):
+    damaged = _undecodable_records(sitl_fixture, tmp_path / "damaged.bin", 3)
+    note = "30 bytes of the log are not valid records"
+    code, out, err = run(capsys, "analyze", damaged, "--strict", "--battery-profile", "lipo-4s")
+    assert code == 0 and f"damage: {note}" in out
+    code, out, err = run(capsys, "diff", sitl_fixture, damaged, "--battery-profile", "lipo-4s")
+    assert f"damage: {note}" in out and "verdict:" in out
+    code, out, err = run(capsys, "--json", "diff", sitl_fixture, damaged, "--battery-profile", "lipo-4s")
+    card = json.loads(out)["data"]["card"]
+    assert card["baseline"]["damage"] == [] and card["candidate"]["damage"][0].startswith(note)
+    code, out, err = run(capsys, "trim", damaged, "--out", tmp_path / "small.bin")
+    assert code == 0 and f"damage: {note}" in out
+    code, out, err = run(capsys, "--json", "trim", damaged, "--out", tmp_path / "small2.bin")
+    assert json.loads(out)["data"]["trim"]["unparsed_bytes"] == 30
+    code, out, err = run(capsys, "plan", damaged)
+    assert code == 0 and f"damage: {note}" in err
+    json.loads(out)                                               # stdout still holds only the plan

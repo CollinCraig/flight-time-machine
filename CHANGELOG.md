@@ -28,6 +28,15 @@ Fixes for a December 2026 security audit. Each finding has a regression test in
   about 2 s now).
 - A damaged ArduPilot log no longer floods stderr: pymavlink is silenced, a log with more than
   1 percent unparseable bytes is exit 2, and smaller damage is noted in the scorecard.
+- A FMT Length under 3 is refused when the definition is read, on every reader path, even when
+  its format string names fields: such a type with the format "I" still hung the legacy indexer.
+  pymavlink's retry after an undecodable record is a loop that must move forward, not one stack
+  frame per record (a run of them ended in a RecursionError), and a record read twice is refused.
+- Records that never decode no longer count as valid: a type whose Length does not match its
+  format string, a type defined twice with different layouts, and a record cut off by the end of
+  the file are damage. A 692,468-byte log with 8,000 such bytes is exit 2 for `analyze`, `diff`,
+  `trim` and `plan` (it used to PASS with no note); smaller damage is printed as a `damage:` line
+  by `analyze`, `diff`, `trim` and `plan`, and is in the diff card and the `trim` result.
 - Release and CI builds install `build`, `twine` and `hatchling` from a hash-pinned requirements
   file and build without isolation; `hatchling` is pinned to 1.33.0; every CI action is pinned to
   a commit SHA; the CI wheel job runs `ftm selftest --require-firmware` from an empty directory.

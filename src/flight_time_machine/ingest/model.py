@@ -31,6 +31,16 @@ import numpy as np
 
 Stream = dict[str, np.ndarray]
 
+# A reader's note when part of the file is not records it could decode ("2,048 bytes of the log are ...").
+DAMAGE_NOTE = "bytes of the log are not valid records"
+
+
+def damage_notes(notes) -> list[str]:
+    """The notes that report damage to the log file. ``notes`` may come from a scorecard file: anything else is ignored."""
+    if not isinstance(notes, list):
+        return []
+    return [note for note in notes if isinstance(note, str) and DAMAGE_NOTE in note]
+
 
 @dataclass
 class Event:

@@ -286,6 +286,7 @@ def _print_scorecard(scorecard: dict) -> None:
     size = f"{log['bytes'] / 1e6:.2f} MB" if log.get("bytes") else "unknown size"
     say(f"{log['file']}: {log['autopilot']} log, {size}, {fnum(log['duration_s'], '.1f')} s"
         + (f", {log['firmware']}" if log.get("firmware") else ""))
+    _say_damage(log.get("notes"))
     flight = scorecard.get("flight")
     if flight:
         say(f"flight: armed {fnum(flight['t_arm'], '.1f')} s, airborne {fnum(flight['air_time_s'], '.1f')} s, "
@@ -306,6 +307,13 @@ def _print_scorecard(scorecard: dict) -> None:
     say()
     score = "n/a" if scorecard["score"] is None else f"{scorecard['score']:.1f}"
     say(f"overall: {scorecard['status']}  (score {score})")
+
+
+def _say_damage(notes, indent: str = "") -> None:
+    """Name the damage a reader found in a log, so a grade is never shown without it."""
+    from .ingest.model import damage_notes
+    for note in damage_notes(notes):
+        say(f"{indent}damage: {note}")
 
 
 def cmd_analyze(args) -> int:
@@ -408,7 +416,9 @@ def _report_diff(card, json_out, html_out, report_only) -> tuple[int, dict]:
     from .report import diffcard
     files = {}
     say(f"baseline:  {card['baseline']['file']}  ({card['baseline']['status']}, score {card['baseline']['score']})")
+    _say_damage(card["baseline"].get("damage"), "           ")
     say(f"candidate: {card['candidate']['file']}  ({card['candidate']['status']}, score {card['candidate']['score']})")
+    _say_damage(card["candidate"].get("damage"), "           ")
     say()
     for gate in card["gates"]:
         digits = 0 if gate["unit"] == "count" else 3
@@ -572,10 +582,17 @@ def cmd_diff_batch(args) -> int:
 
 def cmd_plan(args) -> int:
     from .ingest import load_log
+    from .ingest.model import damage_notes
     from .replay.mission import plan_from_log
     _guard_outputs({"the log": args.log}, {"--out": args.out})
-    plan = plan_from_log(load_log(args.log))
+    log = load_log(args.log)
+    plan = plan_from_log(log)
     _RUN.data["plan"] = plan.as_dict()
+    damage = damage_notes(log.notes)
+    if damage:
+        _RUN.data["damage"] = damage
+        for note in damage:         # stderr: without --out the plan itself is the output
+            _complain(f"ftm: damage: {note}")
     if args.out:
         _RUN.data["files"] = {"plan": str(plan.save(args.out))}
         say(f"plan: {_RUN.data['files']['plan']} ({len(plan.waypoints)} targets, {plan.source})")
@@ -591,6 +608,8 @@ def cmd_trim(args) -> int:
     biggest = ", ".join(f"{name} {size / 1e6:.2f} MB" for name, size in list(result["dropped"].items())[:4])
     say(f"{args.out}: {result['bytes_out']:,} bytes (from {result['bytes_in']:,}); "
         f"dropped {len(result['dropped'])} record types" + (f", largest: {biggest}" if biggest else ""))
+    if result["unparsed_bytes"]:
+        say(f"damage: {result['unparsed_bytes']:,} bytes of the log are not valid records and were not copied")
     _RUN.data.update(trim=result, files={"log": str(args.out)})
     return EXIT_OK
 

@@ -51,11 +51,15 @@ def copter() -> DataFlash:
     return df
 
 
-def zero_length_fmt(path: str | Path, length: int = 0) -> Path:
-    """181 bytes: a FMT record that gives type 0x90 a Length under the 3-byte header, then one such record."""
+def zero_length_fmt(path: str | Path, length: int = 0, fmt: bytes = b"", body: bytes = b"") -> Path:
+    """A FMT record that gives type 0x90 a Length under the 3-byte header, then one such record.
+
+    With the defaults it is 181 bytes. ``fmt`` gives the type a format string and ``body`` the
+    bytes after the record's header, so the record is visited by the indexers but never decodes.
+    """
     data = fmt_record(0x80, 89, b"FMT", b"BBnNZ", b"Type,Length,Name,Format,Columns")
-    data += fmt_record(0x90, length, b"", b"", b"")
-    data += HEAD + bytes([0x90])
+    data += fmt_record(0x90, length, b"", fmt, b"")
+    data += HEAD + bytes([0x90]) + body
     path = Path(path)
     path.write_bytes(data)
     return path
