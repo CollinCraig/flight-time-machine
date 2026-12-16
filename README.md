@@ -1,8 +1,6 @@
 # Flight Time-Machine
 
 [![CI](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
 Catch flight-controller regressions before the next flight. `ftm` reads ArduPilot `.bin` and
 PX4 `.ulg` logs, grades each flight, and compares a candidate against a baseline with
@@ -26,44 +24,29 @@ uvx --from . ftm diff tests/fixtures/sitl_hover.bin examples/logs/sitl_hover_gps
   --battery-profile lipo-4s --html-out diff.html
 ```
 
-The first command grades the bundled hover flight:
-
-```
-sitl_hover.bin: ardupilot log, 0.68 MB, 79.1 s, ArduCopter V4.8.0-dev (44d4d68b)
-flight: armed 43.9 s, airborne 31.0 s, max altitude 5.0 m
-
-  PASS   96.7  IMU vibration     IMU 0 at 25 Hz: RMS x/y/z 0.117/0.067/0.333 m/s^2, strongest line 10.2 Hz (0.140 m/s^2), 0 clips
-  PASS   95.8  Estimator health  EKF3 (XKF4): max innovation ratio 0.07, 0 lane switches, 0 EKF failsafe events
-  PASS   80.1  Battery           4S lipo (lipo-4s): IR 23.9 mOhm, sag 0.77 V, min 16.03 V (4.01 V/cell), peak 30.4 A, 194 mAh
-  PASS   86.6  Control tracking  RMSE roll 0.44 deg, pitch 0.34 deg, yaw 2.23 deg, altitude 0.028 m
-  PASS   84.9  Landing accuracy  1 landing(s), CEP50 3.5 cm against takeoff point, touchdown at 0.50 m/s
-  NA      n/a  Companion sync    no companion timeline given
-
-overall: PASS  (score 80.1)
-```
+The first command grades the bundled hover flight: vibration, estimator health, battery,
+control tracking and landing accuracy all pass, and companion sync is NA because no companion
+timeline was given.
 
 The second compares it with the GPS-dropout flight, writes `diff.html` (the image above) and
-exits 1:
+exits 1. The gate table, trimmed to the rows that matter:
 
 ```
 baseline:  sitl_hover.bin  (PASS, score 80.1)
 candidate: sitl_hover_gps_dropout.bin  (FAIL, score 0.0)
 
-  PASS  EKF stability       Highest innovation test ratio                    0.070 ->     0.050 ratio
   FAIL  EKF stability       EKF failsafe or divergence events                    0 ->         2 count
         candidate 2 count is above the limit 0 count
   FAIL  EKF stability       Airborne time without an absolute position       0.000 ->     1.200 s
         candidate 1.2 s is above the limit 0.5 s
   PASS  Recovery time       Recovery time after the fault clears               n/a ->     1.300 s
-  PASS  Altitude overshoot  Highest altitude above target                    0.119 ->     0.074 m
-  PASS  Landing CEP         Landing CEP50                                    3.510 ->     4.260 cm
 
-verdict: FAIL  (2 of 6 gates failed: EKF failsafe or divergence events (candidate 2 count is above the limit 0 count); Airborne time without an absolute position (candidate 1.2 s is above the limit 0.5 s))
-diff card: diff.html
+verdict: FAIL  (2 of 6 gates failed: ...)
 ```
 
-The GPS dropout trips the failsafe and position-lost gates. The two logs came from different
-ArduCopter builds (V4.8.0-dev and V4.7.2), so small shifts in the passing gates are noise, not
+The GPS dropout trips the failsafe and position-lost gates, and the vehicle recovers once the
+fault clears. The two logs came from different ArduCopter builds (V4.8.0-dev and V4.7.2), so
+small shifts in the passing gates (innovation ratio, overshoot, landing CEP) are noise, not
 findings. [How the candidate was made](docs/REFERENCE.md#the-bundled-diff-and-how-it-was-made).
 
 ## Install
@@ -95,7 +78,7 @@ an ArduCopter SITL binary ([simulator setup](docs/REFERENCE.md#simulator-setup))
 | Score a flight | `ftm analyze` | Vibration, estimator health, battery, control tracking, landing accuracy and companion sync, each PASS, WARN, FAIL or NA with a 0 to 100 score. JSON scorecard and one offline HTML report. |
 | Compare flights | `ftm diff`, `ftm diff-batch` | Six regression gates (EKF stability, recovery time, altitude overshoot, landing CEP). Exit 1 when a gate fails or can't be graded. JSON and HTML diff cards. |
 | Replay with faults | `ftm replay`, `ftm inject` | Fly a recorded timeline (or a mission) again in headless ArduCopter SITL, optionally with GPS, optical flow, compass, battery or MAVLink link faults. |
-| HIL groundwork | `ftm hil ...` | A serial fault-injection target for an Arduino UNO R4 WiFi, tested on a PC against a Python mock. It hasn't run on a board or been wired to an autopilot yet. |
+| HIL groundwork | `ftm hil ...` | A serial fault-injection target for an Arduino UNO R4 WiFi. The C99 firmware core is compiled on a PC and checked byte for byte against a Python mock ([how the differential testing works](hil_bridge/README.md#tests)). It hasn't run on a board or been wired to an autopilot yet. |
 
 Helpers: `ftm plan` prints a log's replay timeline, `ftm trim` shrinks a `.bin` to the records
 the analysis reads, `ftm profiles` lists faults, missions and battery profiles, and
@@ -209,7 +192,8 @@ Live simulator tests run when `FTM_ARDUCOPTER_BIN` is set.
 
 - [docs/REFERENCE.md](docs/REFERENCE.md): every command, the JSON result, scorecard and diff card
   contents, simulator setup, batch diffs, HIL bridge, input limits, layout and releases.
-- [hil_bridge/README.md](hil_bridge/README.md): wiring, wire protocol and bench bring-up.
+- [hil_bridge/README.md](hil_bridge/README.md): wiring, wire protocol, bench bring-up, and the
+  differential tests that hold the C99 firmware core to the Python mock.
 - [CHANGELOG.md](CHANGELOG.md) and [llms.txt](llms.txt) (a compact guide for tools and agents).
 
 ## License
