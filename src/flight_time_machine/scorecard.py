@@ -165,7 +165,7 @@ def analyze_log(log: FlightLog, options: AnalyzeOptions | None = None) -> Analys
     thresholds = load_thresholds(options.thresholds_path)
     profile = battery_profile(options.battery_profile, options.cells, options.capacity_mah)
     flights = phases.find_flights(log)
-    flight = phases.primary_flight(log)
+    flight = phases.primary_flight(log, flights)
 
     vib = vibration.analyze(log, flight)
     spectra = vib.pop("spectra", {})
@@ -178,7 +178,14 @@ def analyze_log(log: FlightLog, options: AnalyzeOptions | None = None) -> Analys
     comp = companion_sync.analyze(log, timeline, flights, options.companion_offset_s)
     lnd = landing.analyze(log, flights, comp.get("touchdown_targets"))
 
-    fault_window = options.fault_window or phases.detect_fault_window(log, flight)
+    if options.fault_window is not None:
+        fault_window = fit_fault_window(options.fault_window, log)
+        if fault_window is None:
+            start, end = options.fault_window
+            raise ValueError(f"the fault window {start:g} s to {end:g} s does not overlap the log "
+                             f"({log.t_start:.1f} s to {log.t_end:.1f} s)")
+    else:
+        fault_window = phases.detect_fault_window(log, flight)
     recovery = estimator.recovery(log, fault_window, flight, settle_ratio=est_levels["warn"])
 
     subsystems: dict[str, dict] = {}
@@ -325,6 +332,19 @@ def analyze_log(log: FlightLog, options: AnalyzeOptions | None = None) -> Analys
                     battery_profile=profile)
 
 
+def fit_fault_window(window, log: FlightLog) -> tuple[float, float] | None:
+    """A fault window cut to the time the log covers, or None when the two do not overlap.
+
+    The window comes from the user or from a file next to the log, and the recovery metric
+    samples it every 50 ms: an end at 20,000,000 s used to allocate 14 GB.
+    """
+    start, end = (float(value) for value in window)
+    if not (math.isfinite(start) and math.isfinite(end)):
+        return None
+    start, end = max(start, log.t_start), min(end, log.t_end)
+    return (start, end) if start < end else None
+
+
 def _recorded_fault_window(path: Path) -> tuple[float, float] | None:
     """The fault window from the run record ``ftm replay`` writes next to a log, if there is one.
 
@@ -336,7 +356,7 @@ def _recorded_fault_window(path: Path) -> tuple[float, float] | None:
     try:
         window = json.loads(record.read_text(encoding="utf-8")).get("fault_window") or {}
         start, end = window.get("start"), window.get("end")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         return None
     # The record is a file next to the log, not part of it: only a real window is taken from it.
     for value in (start, end):
@@ -356,7 +376,12 @@ def analyze_file(path: str | Path, options: AnalyzeOptions | None = None) -> Ana
     if options.fault_window is None and phases.detect_fault_window(log, phases.primary_flight(log)) is None:
         recorded = _recorded_fault_window(Path(path))
         if recorded:
-            options = dataclasses.replace(options, fault_window=recorded)
+            fitted = fit_fault_window(recorded, log)
+            if fitted is None:
+                log.notes.append(f"the run record's fault window ({recorded[0]:g} s to {recorded[1]:g} s) "
+                                 f"does not overlap the log and was ignored")
+            else:
+                options = dataclasses.replace(options, fault_window=fitted)
     return analyze_log(log, options)
 
 

@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path, PureWindowsPath
 
 from . import __version__
+from .guards import printable
 
 EXIT_OK, EXIT_GATE, EXIT_ERROR = 0, 1, 2
 RESULT_SCHEMA = "ftm.result/1"
@@ -64,7 +65,12 @@ def _lose_stdout() -> None:
 
 
 def say(text: str = "") -> None:
-    """Text for a person. With --json it goes to stderr, so stdout holds the result object only."""
+    """Text for a person. With --json it goes to stderr, so stdout holds the result object only.
+
+    Text read from a log or a scorecard can hold terminal escape sequences, so every line is
+    filtered here: nothing a file contains can clear the screen or print a fake verdict.
+    """
+    text = printable(text)
     if _RUN.json_mode:
         try:
             print(text, file=sys.stderr, flush=True)
@@ -94,11 +100,27 @@ def _envelope(code: int) -> dict:
                      "data": _RUN.data or None, "error": _RUN.error})
 
 
-def _emit_result(code: int) -> None:
+def _emit_result(code: int) -> int:
+    """Print the result object and return the exit status, which only changes when that object cannot be built.
+
+    --json promises exactly one JSON object on stdout. When the full object cannot be made
+    (data nested too deeply, a value JSON cannot hold), a minimal one with the error is printed
+    instead and the status becomes 2.
+    """
     try:
-        print(json.dumps(_envelope(code), allow_nan=False, default=str), flush=True)
+        text = json.dumps(_envelope(code), allow_nan=False, default=str)
+    except Exception as error:     # RecursionError, ValueError, TypeError: never a traceback instead of JSON
+        code = EXIT_ERROR
+        message = _error_message(error)
+        _complain(f"ftm: error: {message}")
+        text = json.dumps({"schema": RESULT_SCHEMA, "version": __version__, "command": _RUN.command,
+                           "ok": False, "exit_code": code, "verdict": None, "data": None,
+                           "error": {"code": _error_code(error), "message": message}})
+    try:
+        print(text, flush=True)
     except (OSError, ValueError):
         _lose_stdout()
+    return code
 
 
 def _positive(text: str) -> float:
@@ -106,6 +128,28 @@ def _positive(text: str) -> float:
     if not 0 < value < float("inf"):
         raise argparse.ArgumentTypeError(f"must be a number above zero, got {text}")
     return value
+
+
+def _seconds(text: str) -> float:
+    """A finite number of seconds (``nan`` and ``inf`` parse as floats but are no time)."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a number of seconds, got {text}") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise argparse.ArgumentTypeError(f"must be a finite number of seconds, got {text}")
+    return value
+
+
+def _fault_window_arg(args):
+    """``--fault-window START END`` as a tuple, or None. START must come before END."""
+    window = getattr(args, "fault_window", None)
+    if not window:
+        return None
+    start, end = window
+    if not start < end:
+        raise ValueError(f"--fault-window: START ({start:g}) must be before END ({end:g})")
+    return (float(start), float(end))
 
 
 # ---- shared option groups ---------------------------------------------------------------------------
@@ -116,7 +160,7 @@ def _add_analysis_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--cells", type=int, metavar="N", help="series cell count (overrides the profile)")
     group.add_argument("--capacity-mah", type=float, metavar="MAH", help="rated pack capacity (overrides the profile)")
     group.add_argument("--thresholds", metavar="FILE", help="YAML or JSON file with threshold overrides")
-    group.add_argument("--fault-window", nargs=2, type=float, metavar=("START", "END"),
+    group.add_argument("--fault-window", nargs=2, type=_seconds, metavar=("START", "END"),
                        help="fault window in log seconds, when the log itself does not record one")
 
 
@@ -151,13 +195,14 @@ def _add_gate_options(parser: argparse.ArgumentParser, *, batch=False) -> None:
                        help="the verdict is NO_DATA, never PASS, when fewer than N gates were graded (default: 1)")
 
 
-def _analyze_options(args) -> "AnalyzeOptions":
+def _analyze_options(args):
+    """The analysis options (``scorecard.AnalyzeOptions``) given on the command line."""
     from .scorecard import AnalyzeOptions
     return AnalyzeOptions(
         battery_profile=args.battery_profile, cells=args.cells, capacity_mah=args.capacity_mah,
         thresholds_path=args.thresholds, companion_jsonl=getattr(args, "companion_jsonl", None),
         companion_offset_s=getattr(args, "companion_offset", None),
-        fault_window=tuple(args.fault_window) if args.fault_window else None)
+        fault_window=_fault_window_arg(args))
 
 
 def _run_options(args):
@@ -616,8 +661,7 @@ def cmd_hil_feed(args) -> int:
     from .ingest import load_log
     _guard_outputs({"the log": args.log}, {"--json-out": args.json_out})
     plan = build_feed(load_log(args.log), rate_hz=args.rate, max_seconds=args.max_seconds,
-                      gps_fault=not args.no_gps_fault,
-                      fault_window=tuple(args.fault_window) if args.fault_window else None)
+                      gps_fault=not args.no_gps_fault, fault_window=_fault_window_arg(args))
     say(f"stream: {plan.source}, {plan.duration_ms / 1000:.1f} s, {len(plan.commands)} scheduled commands")
     say(f"stream sha256: {plan.digest()}")
     _RUN.data["stream"] = {"source": plan.source, "stream_ms": plan.duration_ms, "samples": len(plan.samples),
@@ -797,8 +841,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("log", help="flight log to replay")
     p.add_argument("--port", metavar="PORT", help=port_help)
     p.add_argument("--rate", type=_positive, default=50.0, help="replay samples per second (default: 50)")
-    p.add_argument("--max-seconds", type=float, metavar="SECONDS", help="stop after this much of the flight")
-    p.add_argument("--fault-window", nargs=2, type=float, metavar=("START", "END"),
+    p.add_argument("--max-seconds", type=_positive, metavar="SECONDS", help="stop after this much of the flight")
+    p.add_argument("--fault-window", nargs=2, type=_seconds, metavar=("START", "END"),
                    help="fault window in log seconds (default: the one recorded in the log)")
     p.add_argument("--no-gps-fault", action="store_true", help="do not trigger the GPS fault at the fault window")
     p.add_argument("--imu-bias-mg", type=int, default=0, help="constant X accelerometer bias to inject")
@@ -835,13 +879,23 @@ def _error_code(error: BaseException) -> str:
         return "bridge_error"
     if isinstance(error, OSError):
         return "io_error"
-    if isinstance(error, (ValueError, KeyError, TypeError)):
+    if isinstance(error, (ValueError, KeyError, TypeError, RecursionError)):
         return "bad_input"
     return "runtime_error"
 
 
+def _error_message(error: BaseException) -> str:
+    if isinstance(error, RecursionError):
+        return "an input file is nested too deeply to process"
+    return str(error) or type(error).__name__
+
+
 def main(argv: list[str] | None = None) -> int:
     global _RUN
+    if os.name == "nt":
+        # Windows looks for a program in the current directory before PATH unless this is set. The
+        # tool names its own programs by absolute path; this also covers anything a library starts.
+        os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
     for stream in (sys.stdout, sys.stderr):   # log text can hold bytes the console code page cannot print
         if hasattr(stream, "reconfigure"):
             try:
@@ -862,16 +916,17 @@ def main(argv: list[str] | None = None) -> int:
         # A closed stdout never lands here (say() absorbs it), and no failure is ever reported as success.
         if getattr(args, "debug", False):
             raise
-        code, _RUN.error = EXIT_ERROR, {"code": _error_code(error), "message": str(error)}
-        _complain(f"ftm: error: {error}")
+        message = _error_message(error)
+        code, _RUN.error = EXIT_ERROR, {"code": _error_code(error), "message": message}
+        _complain(f"ftm: error: {message}")
     if _RUN.json_mode:
-        _emit_result(code)
+        code = _emit_result(code)
     return code
 
 
 def _complain(text: str) -> None:
     try:
-        print(text, file=sys.stderr)
+        print(printable(text), file=sys.stderr)
     except (OSError, ValueError):
         pass
 

@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..guards import bounded_grid
 from ..ingest.model import FlightLog
 from ..metrics.phases import Flight, detect_fault_window, primary_flight
 from . import protocol as p
 from .bridge import HilBridge
 
 GRAVITY = 9.80665
+MAX_FEED_SAMPLES = 500_000    # 2.8 hours at 50 Hz; every sample becomes one frame object
 
 
 @dataclass
@@ -80,7 +82,8 @@ def build_feed(log: FlightLog, rate_hz: float = 50.0, flight: Flight | None = No
     if max_seconds is not None:
         t1 = min(t1, t0 + max_seconds)
     step = 1.0 / rate_hz
-    t = np.arange(t0, t1, step)
+    t = bounded_grid(t0, t1, step, "replay feed (shorten it with --max-seconds or lower --rate)",
+                     limit=MAX_FEED_SAMPLES)
     imu, batt, gps = log.streams[imus[0]], log.get("batt"), log.get("gps")
     accel = [_interp(t, imu, f"a{axis}") / GRAVITY * 1000.0 for axis in "xyz"]
     gyro = [np.degrees(_interp(t, imu, f"g{axis}")) * 10.0 for axis in "xyz"]

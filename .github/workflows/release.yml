@@ -6,7 +6,11 @@ name: Release
 #
 # PyPI publishing uses Trusted Publishing (OIDC, no API token) and is skipped until the
 # repository variable PYPI_PUBLISH is set to "true". Before that, add a Trusted Publisher on
-# pypi.org for this repository, workflow file release.yml, environment "pypi".
+# pypi.org for this repository, workflow file release.yml, environment "pypi", and give that
+# environment a required reviewer and a v* tag rule in the repository settings.
+#
+# The build and upload tools come from .github/requirements/build-tools.txt, pinned by hash, and
+# the build runs without isolation so the hatchling pinned there is the one that builds.
 
 on:
   push:
@@ -58,10 +62,10 @@ jobs:
             echo "::error::tag $TAG does not match version $version in pyproject.toml"
             exit 1
           fi
-      - name: Build sdist and wheel
+      - name: Build sdist and wheel with hash-pinned tools
         run: |
-          python -m pip install build twine
-          python -m build
+          python -m pip install --require-hashes -r .github/requirements/build-tools.txt
+          python -m build --no-isolation
       - name: Check distribution metadata
         run: twine check --strict dist/*
       - name: Smoke-test the wheel in a clean environment

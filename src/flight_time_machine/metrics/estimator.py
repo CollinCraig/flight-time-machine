@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..guards import bounded_grid
 from ..ingest.model import FlightLog, window
 from .phases import Flight
 
@@ -100,7 +101,7 @@ def recovery(log: FlightLog, fault_window: tuple[float, float] | None, flight: F
     t_stop = flight.t_touchdown if flight else log.t_end
     out: dict = {"available": True, "fault_start_s": round(start, 3), "fault_end_s": round(end, 3),
                  "fault_duration_s": round(end - start, 3), "settle_ratio": settle_ratio, "hold_s": hold_s}
-    grid = np.arange(end, max(t_stop, end + hold_s), 0.05)
+    grid = bounded_grid(end, max(t_stop, end + hold_s), 0.05, "fault recovery")
     ok = healthy_mask(log, grid, settle_ratio)
     need = int(round(hold_s / 0.05))
     recovered = None
@@ -111,7 +112,7 @@ def recovery(log: FlightLog, fault_window: tuple[float, float] | None, flight: F
             recovered = float(grid[i - need + 1])
             break
     out["estimator_recovery_s"] = round(recovered - end, 2) if recovered is not None else None
-    during = np.arange(start, end, 0.05)
+    during = bounded_grid(start, end, 0.05, "fault window")
     out["unhealthy_s_during_fault"] = round(float(np.sum(~healthy_mask(log, during, settle_ratio)) * 0.05), 2)
 
     failsafes = [e for e in log.events_of("failsafe") if start <= e.t <= end + 30.0]
@@ -137,7 +138,7 @@ def recovery(log: FlightLog, fault_window: tuple[float, float] | None, flight: F
     # Position drift against simulator truth, when the log has it (SITL only).
     sim, pos = log.get("sim"), log.get("pos")
     if sim is not None and pos is not None:
-        span = np.arange(start, min(end + 5.0, t_stop), 0.1)
+        span = bounded_grid(start, min(end + 5.0, t_stop), 0.1, "position drift")
         if len(span):
             lat0 = np.radians(np.interp(span, sim["t"], sim["lat"]))
             north = np.radians(np.interp(span, pos["t"], pos["lat"]) - np.interp(span, sim["t"], sim["lat"])) * 6371000.0

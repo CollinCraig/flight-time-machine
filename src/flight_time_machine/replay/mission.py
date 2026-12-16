@@ -13,8 +13,11 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from ..guards import bounded_grid
 from ..ingest.model import FlightLog
 from .sitl import DEFAULT_HOME
+
+MAX_PLAN_TARGETS = 50_000     # a 24 h log resampled every 2 s is 43,200 targets
 
 # Parameters copied from a source log into the replay so the simulated airframe matches.
 CARRY_OVER = (
@@ -177,9 +180,15 @@ def _flight_arm_time(log: FlightLog) -> tuple[float, float]:
     if alt is None:
         return max(intervals, key=lambda iv: iv[1] - iv[0])
 
+    t, values = alt["t"], alt["alt"]
+    if len(t) > 1 and np.any(np.diff(t) < 0):
+        order = np.argsort(t, kind="stable")
+        t, values = t[order], values[order]
+
     def peak(iv):
-        keep = (alt["t"] >= iv[0]) & (alt["t"] <= iv[1])
-        return float(np.nanmax(alt["alt"][keep])) if keep.any() else -1.0
+        # A slice of the sorted stream: one rescan per armed interval was quadratic.
+        part = values[np.searchsorted(t, iv[0], "left"):np.searchsorted(t, iv[1], "right")]
+        return float(np.nanmax(part)) if len(part) and np.isfinite(part).any() else -1.0
     return max(intervals, key=peak)
 
 
@@ -236,7 +245,7 @@ def plan_from_log(log: FlightLog, name: str | None = None, resample_s: float = 2
         cruise = float(np.nanpercentile(alt["alt"][in_flight], 90))
         above = np.where(in_flight & (alt["alt"] >= 0.9 * cruise))[0]
         t_first = float(alt["t"][above[0]] - t_arm) if len(above) else 5.0
-        for t_rel in np.arange(t_first, end_t - 0.5, resample_s):
+        for t_rel in bounded_grid(t_first, end_t - 0.5, resample_s, "replay timeline", limit=MAX_PLAN_TARGETS):
             t_abs = t_arm + float(t_rel)
             north = float(np.interp(t_abs, local["t"], local["n"])) - n0
             east = float(np.interp(t_abs, local["t"], local["e"])) - e0

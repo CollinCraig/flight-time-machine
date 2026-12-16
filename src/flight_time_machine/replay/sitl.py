@@ -30,6 +30,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..guards import windows_system_program
+
 ENV_BIN = "FTM_ARDUCOPTER_BIN"
 ENV_DISTRO = "FTM_WSL_DISTRO"
 ENV_DEFAULTS = "FTM_SITL_DEFAULTS"
@@ -135,6 +137,15 @@ class NativeBackend:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def find_wsl() -> str | None:
+    """``wsl.exe`` in the Windows system folder, by absolute path.
+
+    A PATH search on Windows looks in the current directory first, so a ``wsl.exe`` planted
+    next to the user's logs would have run instead of the real one.
+    """
+    return windows_system_program("wsl.exe") if os.name == "nt" else None
+
+
 class WslBackend:
     """Run the simulator inside a WSL distribution from a Windows host."""
 
@@ -142,9 +153,10 @@ class WslBackend:
 
     def __init__(self, distro: str | None = None):
         self.distro = distro or os.environ.get(ENV_DISTRO)
-        self.wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+        self.wsl = find_wsl()
         if not self.wsl:
-            raise SitlError("wsl.exe not found: WSL is needed to run a Linux SITL binary from Windows")
+            raise SitlError("wsl.exe not found in the Windows system folder: WSL is needed to run a Linux SITL "
+                            "binary from Windows")
 
     def _argv(self, *command: str, cwd: str | None = None) -> list[str]:
         argv = [self.wsl]

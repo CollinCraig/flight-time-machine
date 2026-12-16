@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import os
 import random
-import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
 
+from ..guards import find_program, windows_system_program
 from . import protocol as p
 from .device import MockDevice
 
@@ -136,25 +136,37 @@ def fuzz_device(operations: int = 6000, seed: int = 20260101) -> RecordingDevice
 
 
 def firmware_dir() -> Path | None:
-    """``hil_bridge/firmware`` of a repository checkout, or None (an installed package has no firmware).
+    """The firmware sources to compile, or None.
 
-    Looked for in ``FTM_FIRMWARE_DIR``, next to this source tree, and under the current directory.
+    Looked for in ``FTM_FIRMWARE_DIR`` (set on purpose), in the copy shipped inside this package
+    (a wheel install), and in ``hil_bridge/firmware`` of the repository checkout this module was
+    loaded from (an editable install or a test run). Never under the current directory: the
+    self-test compiles and runs what it finds, so a cloned repository or an unpacked log bundle
+    must not be able to supply that code.
     """
-    places = [Path(__file__).resolve().parents[3] / "hil_bridge" / "firmware",
-              Path.cwd() / "hil_bridge" / "firmware"]
+    here = Path(__file__).resolve()
+    places = [here.parent / "firmware"]
+    if len(here.parents) > 3 and here.parents[2].name == "src" and (here.parents[3] / "pyproject.toml").is_file():
+        places.append(here.parents[3] / "hil_bridge" / "firmware")
     if os.environ.get(FIRMWARE_ENV):
         places.insert(0, Path(os.environ[FIRMWARE_ENV]))
     return next((path.resolve() for path in places if (path / HARNESS_SOURCE).is_file()), None)
 
 
 def find_compiler():
-    """A C compiler as (argv prefix, kind), or None. On Windows the compiler inside WSL is used."""
+    """A C compiler as (argv prefix, kind), or None. On Windows the compiler inside WSL is used.
+
+    Every program is named by its absolute path, found on PATH but never in the current
+    directory, so a planted ``gcc.exe`` or ``wsl.exe`` next to the user's files is not run.
+    """
     for name in ("cc", "gcc", "clang"):
-        if shutil.which(name):
-            return [name], "native"
-    if os.name == "nt" and shutil.which("wsl.exe"):
+        program = find_program(name)
+        if program:
+            return [program], "native"
+    wsl = windows_system_program("wsl.exe") if os.name == "nt" else None
+    if wsl:
         distro = os.environ.get("FTM_WSL_DISTRO")
-        prefix = ["wsl.exe"] + (["-d", distro] if distro else [])
+        prefix = [wsl] + (["-d", distro] if distro else [])
         try:
             probe = subprocess.run(prefix + ["--exec", "gcc", "--version"], capture_output=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
@@ -189,7 +201,8 @@ def run_harness(script: list[str], workdir: Path | None = None, sanitize: bool |
     if compiler is None:
         raise ParityError("no C compiler on this machine (cc, gcc, clang, or gcc inside WSL)")
     if firmware is None:
-        raise ParityError("the firmware sources are not here: run from a repository checkout")
+        raise ParityError("the firmware sources are not installed with this package (set FTM_FIRMWARE_DIR "
+                          "to a hil_bridge/firmware folder you trust)")
     prefix, kind = compiler
     flags = BASE_FLAGS + (SANITIZE_FLAGS if (sanitize_requested() if sanitize is None else sanitize) else [])
     text = "\n".join(script) + "\n"

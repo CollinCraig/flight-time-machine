@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from pyulog import ULog
 
+from ..guards import log_text
 from .model import Event, FlightLog, interp
 
 # vehicle_status.nav_state values (PX4 main line).
@@ -60,7 +61,10 @@ def load(path: str | Path) -> FlightLog:
     ulog = ULog(str(path))
     log = FlightLog(path=str(path), autopilot="px4")
     info = ulog.msg_info_dict
-    log.firmware = " ".join(str(info[k]) for k in ("sys_name", "ver_sw_release_str", "ver_sw") if k in info) or "PX4"
+    # Every string from the file is reduced to printable ASCII: a hostile sys_name could otherwise
+    # carry terminal escape sequences into the printed scorecard.
+    log.firmware = " ".join(log_text(info[k]) for k in ("sys_name", "ver_sw_release_str", "ver_sw")
+                            if k in info).strip() or "PX4"
     s = log.streams
 
     imu = _topic(ulog, "sensor_combined")
@@ -178,18 +182,18 @@ def load(path: str | Path) -> FlightLog:
         if number is None:
             damaged += 1
         else:
-            log.params[name] = number
+            log.params[log_text(name)] = number
     for timestamp, name, value in ulog.changed_parameters:
         number = _param_value(value)
         if number is None:
             damaged += 1
             continue
-        log.param_changes.append((timestamp / 1e6, name, number))
-        log.params[name] = number
+        log.param_changes.append((timestamp / 1e6, log_text(name), number))
+        log.params[log_text(name)] = number
     if damaged:
         log.notes.append(f"{damaged} parameter record(s) had no numeric value and were skipped")
     for message in ulog.logged_messages:
-        log.events.append(Event(message.timestamp / 1e6, "text", str(message.message)))
+        log.events.append(Event(message.timestamp / 1e6, "text", log_text(message.message)))
     log.events.sort(key=lambda e: e.t)
     return log
 

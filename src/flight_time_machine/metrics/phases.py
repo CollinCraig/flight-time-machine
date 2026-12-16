@@ -44,8 +44,22 @@ def _touchdown_from_altitude(t: np.ndarray, alt: np.ndarray, t_end: float) -> fl
     return float(t[above[-1] + 1])
 
 
+def _event_times(log: FlightLog, kind: str) -> np.ndarray:
+    return np.sort(np.array([e.t for e in log.events_of(kind)], dtype=float))
+
+
+def _between(times: np.ndarray, t0: float, t1: float) -> np.ndarray:
+    """The part of a sorted array with t0 <= t <= t1, found by bisection."""
+    return times[np.searchsorted(times, t0, "left"):np.searchsorted(times, t1, "right")]
+
+
 def find_flights(log: FlightLog) -> list[Flight]:
-    """Every armed interval in which the vehicle left the ground, in time order."""
+    """Every armed interval in which the vehicle left the ground, in time order.
+
+    The event times and the altitude stream are sorted once and each armed interval takes a
+    slice by bisection. Rescanning every event and every altitude sample for every interval was
+    quadratic: 16,000 arm and disarm pairs in a 385 KB log took two minutes.
+    """
     intervals = log.armed_intervals()
     alt = log.get("alt")
     if not intervals and alt is not None:
@@ -53,14 +67,21 @@ def find_flights(log: FlightLog) -> list[Flight]:
         above = np.where(alt["alt"] > AIRBORNE_ALT_M)[0]
         if len(above):
             intervals = [(float(alt["t"][above[0]]), float(alt["t"][-1]))]
+    takeoff_times, land_times = _event_times(log, "takeoff"), _event_times(log, "land")
+    alt_t = alt_v = None
+    if alt is not None:
+        alt_t, alt_v = alt["t"], alt["alt"]
+        if len(alt_t) > 1 and np.any(np.diff(alt_t) < 0):
+            order = np.argsort(alt_t, kind="stable")
+            alt_t, alt_v = alt_t[order], alt_v[order]
     flights = []
     for t_arm, t_disarm in intervals:
-        takeoffs = [e.t for e in log.events_of("takeoff") if t_arm <= e.t <= t_disarm]
-        lands = [e.t for e in log.events_of("land") if t_arm <= e.t <= t_disarm]
+        takeoffs = _between(takeoff_times, t_arm, t_disarm)
+        lands = _between(land_times, t_arm, t_disarm)
         max_alt, t_takeoff, t_touchdown, source = 0.0, None, None, ""
         if alt is not None:
-            keep = (alt["t"] >= t_arm) & (alt["t"] <= t_disarm)
-            ta, aa = alt["t"][keep], alt["alt"][keep]
+            lo, hi = np.searchsorted(alt_t, t_arm, "left"), np.searchsorted(alt_t, t_disarm, "right")
+            ta, aa = alt_t[lo:hi], alt_v[lo:hi]
             if len(ta) and np.isfinite(aa).any():
                 max_alt = float(np.nanmax(aa))
                 above = np.where(aa > AIRBORNE_ALT_M)[0]
@@ -68,10 +89,11 @@ def find_flights(log: FlightLog) -> list[Flight]:
                     t_takeoff = float(ta[above[0]])
                 t_touchdown = _touchdown_from_altitude(ta, aa, t_disarm)
                 source = "altitude"
-        if takeoffs:
-            t_takeoff = takeoffs[0] if t_takeoff is None else min(t_takeoff, takeoffs[0])
-        if t_touchdown is None and lands:
-            t_touchdown, source = lands[-1], "land detector"
+        if len(takeoffs):
+            first = float(takeoffs[0])
+            t_takeoff = first if t_takeoff is None else min(t_takeoff, first)
+        if t_touchdown is None and len(lands):
+            t_touchdown, source = float(lands[-1]), "land detector"
         if t_takeoff is None or (alt is not None and max_alt < 1.0):
             continue   # armed but never flew
         if t_touchdown is None:
@@ -80,9 +102,9 @@ def find_flights(log: FlightLog) -> list[Flight]:
     return flights
 
 
-def primary_flight(log: FlightLog) -> Flight | None:
+def primary_flight(log: FlightLog, flights: list[Flight] | None = None) -> Flight | None:
     """The flight with the highest altitude (the longest one when altitude is not logged)."""
-    flights = find_flights(log)
+    flights = find_flights(log) if flights is None else flights
     if not flights:
         return None
     return max(flights, key=lambda f: (f.max_alt_m, f.air_time_s))

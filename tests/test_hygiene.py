@@ -138,6 +138,23 @@ def test_no_secrets(label, pattern):
     assert _hits(re.compile(pattern), skip_binary=True) == [], label
 
 
+def _is_package_source(path: Path, root: Path = ROOT) -> bool:
+    """A Python file under this repository's own src/ folder (not any folder called src above the checkout)."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    return path.suffix == ".py" and len(parts) > 1 and parts[0] == "src"
+
+
+def test_package_source_is_judged_inside_the_checkout():
+    """A checkout under ~/src/... must not make every test file count as package source."""
+    root = Path("/work/src/flight-time-machine")
+    assert _is_package_source(root / "src" / "flight_time_machine" / "cli.py", root)
+    assert not _is_package_source(root / "tests" / "test_cli.py", root)
+    assert not _is_package_source(root / "docs" / "assets" / "render_preview.py", root)
+
+
 def test_simulator_path_is_never_hard_coded():
     """The SITL binary comes from --arducopter-bin or FTM_ARDUCOPTER_BIN, never from a path in the code."""
     cli = (ROOT / "src" / "flight_time_machine" / "cli.py").read_text(encoding="utf-8")
@@ -146,7 +163,7 @@ def test_simulator_path_is_never_hard_coded():
     assert 'ENV_BIN = "FTM_ARDUCOPTER_BIN"' in sitl
     pattern = re.compile(r"[\"'][^\"'\n]*build/sitl/bin/arducopter[\"']")
     for path in FILES:
-        if path.suffix == ".py" and "src" in path.parts:
+        if _is_package_source(path):
             assert not pattern.search(path.read_text(encoding="utf-8")), f"{path.name} hard-codes a simulator path"
 
 

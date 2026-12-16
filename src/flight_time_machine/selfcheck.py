@@ -1,8 +1,9 @@
 """``ftm selftest``: a fast offline check that this installation still fails closed.
 
 Every check has a stable id and runs without hardware, a simulator or a flight log. The
-firmware check compiles the C99 core and compares it with the Python model; it is skipped
-(not failed) when there is no C compiler or no repository checkout.
+firmware check compiles the C99 core shipped with the package and compares it with the Python
+model; it is skipped (not failed) when there is no C compiler. It never compiles sources from the
+current directory.
 """
 from __future__ import annotations
 
@@ -146,7 +147,7 @@ def run_checks(firmware: bool = True, log=None, require_firmware: bool = False) 
             if not firmware:
                 skip = "skipped on request"
             elif parity.firmware_dir() is None:
-                skip = "the firmware sources are not here (not a repository checkout)"
+                skip = "the firmware sources are not installed with this package"
             elif parity.find_compiler() is None:
                 skip = "no C compiler on this machine (cc, gcc, clang, or gcc inside WSL)"
         if skip:

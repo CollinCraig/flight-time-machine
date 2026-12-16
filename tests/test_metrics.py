@@ -277,7 +277,7 @@ def test_multiple_landings_give_a_median_cep():
     assert len(flights) == 3
     result = landing.analyze(log, flights)
     assert result["landing_count"] == 3 and result["reference"] == "takeoff_point"
-    assert [l["radial_error_cm"] for l in result["landings"]] == pytest.approx([10.0, 50.0, 30.0], abs=0.5)
+    assert [row["radial_error_cm"] for row in result["landings"]] == pytest.approx([10.0, 50.0, 30.0], abs=0.5)
     assert result["cep50_cm"] == pytest.approx(30.0, abs=0.5)
     assert result["max_radial_error_cm"] == pytest.approx(50.0, abs=0.5)
 

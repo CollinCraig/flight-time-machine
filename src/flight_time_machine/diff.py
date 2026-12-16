@@ -29,12 +29,14 @@ from pathlib import Path
 import yaml
 
 from . import __version__
+from .guards import MAX_JSON_DEPTH, json_depth_exceeds, printable
 from .scorecard import SCHEMA as SCORECARD_SCHEMA
 from .scorecard import AnalyzeOptions, analyze_file, file_sha256
 
 SCHEMA = "ftm.diff/1"
 PASS, FAIL, NA = "PASS", "FAIL", "NA"
 NO_DATA = "NO_DATA"      # a verdict only: too few gates could be graded
+SCORECARD_STATUSES = ("PASS", "WARN", "FAIL", "NA")
 LIMIT_KEYS = ("max", "max_increase")
 
 DEFAULT_GATES: dict[str, dict] = {
@@ -172,6 +174,22 @@ def _finite_float(text: str | float | int) -> float:
     return value
 
 
+def _check_scorecard_fields(data: dict, source: str) -> None:
+    """The fields a person reads on the terminal: a known status, a numeric score, a plain file name.
+
+    A scorecard file can come from anyone. Its status and score are printed, and its log name
+    is printed and written into reports, so control characters there could fake a verdict.
+    """
+    if data.get("status") not in SCORECARD_STATUSES:
+        raise DiffError(f"{source}: invalid status (expected one of {', '.join(SCORECARD_STATUSES)})")
+    score = data.get("score")
+    if score is not None and not _finite(score):
+        raise DiffError(f"{source}: invalid score")
+    log = data.get("log")
+    if isinstance(log, dict) and isinstance(log.get("file"), str):
+        log["file"] = printable(log["file"]).replace("\n", "?").replace("\t", "?")
+
+
 def _log_file(card: dict, source: str) -> str:
     log = card.get("log")
     name = log.get("file") if isinstance(log, dict) else None
@@ -189,10 +207,14 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
         try:
             data = json.loads(path.read_text(encoding="utf-8"), parse_float=_finite_float,
                               parse_constant=_finite_float)
+        except RecursionError:
+            raise DiffError(f"{path.name}: nested too deeply to be a scorecard") from None
         except ValueError as error:
             raise DiffError(f"{path.name}: {error}") from None
         if not isinstance(data, dict) or data.get("schema") != SCORECARD_SCHEMA:
             raise DiffError(f"{path.name} is not a scorecard (expected schema {SCORECARD_SCHEMA})")
+        if json_depth_exceeds(data):
+            raise DiffError(f"{path.name}: nested more than {MAX_JSON_DEPTH} levels deep, which no scorecard is")
     else:
         data = analyze_file(path, options).scorecard
     metrics = data.get("metrics")
@@ -213,6 +235,8 @@ def load_side(path: str | Path, options: AnalyzeOptions | None = None) -> dict:
         if not valid:
             raise DiffError(f"{path.name}: invalid {section}.{field}")
     _log_file(data, path.name)
+    if path.suffix.lower() == ".json":
+        _check_scorecard_fields(data, path.name)
     return data
 
 

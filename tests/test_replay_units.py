@@ -201,13 +201,13 @@ def test_backend_selection(monkeypatch):
     assert sitl.pick_backend("native").name == "native"
     with pytest.raises(sitl.SitlError, match="unknown SITL backend"):
         sitl.pick_backend("docker")
-    monkeypatch.setattr(sitl.shutil, "which", lambda name: None)
+    monkeypatch.setattr(sitl, "find_wsl", lambda: None)
     with pytest.raises(sitl.SitlError, match="wsl.exe not found"):
         sitl.pick_backend("wsl")
 
 
 def test_wsl_command_lines_never_go_through_a_shell(monkeypatch):
-    monkeypatch.setattr(sitl.shutil, "which", lambda name: "wsl.exe")
+    monkeypatch.setattr(sitl, "find_wsl", lambda: "wsl.exe")
     backend = sitl.WslBackend("Ubuntu-Test")
     assert backend._argv("pgrep", "-f", "ftm-sitl-abc") == ["wsl.exe", "-d", "Ubuntu-Test", "--exec", "pgrep", "-f",
                                                            "ftm-sitl-abc"]

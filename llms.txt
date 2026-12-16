@@ -7,9 +7,13 @@ in ArduCopter SITL. A Python serial client and an Arduino UNO R4 WiFi C99
 firmware core provide a PC-to-board serial fault-injection target (no
 autopilot is connected, and the firmware has not yet run on a board).
 
-## From a repository checkout
+## Install
 
-Use Python 3.10 or newer in an active virtual environment.
+Python 3.10 or newer. Not on PyPI yet: `pip install git+https://github.com/CollinCraig/flight-time-machine.git`.
+
+## From a clone
+
+Use an active virtual environment.
 
 ```sh
 python -m pip install -e ".[dev]"
@@ -30,13 +34,17 @@ pytest -v -k "not sitl_e2e"
 - `ftm diff` fails closed: unusable input (zero gradable gates, invalid gate limits, non-finite
   JSON) is an error with exit 2; in a usable candidate a gate with no finite value fails (exit 1);
   with `--require-graded N`, too few graded gates is `NO_DATA`, never `PASS`.
-- `ftm selftest --json` is a fast offline check with one row per check id.
+- `ftm selftest --json` is a fast offline check with one row per check id. Its firmware check
+  compiles only the C sources shipped with the package, never anything in the current directory.
+- Untrusted input is bounded: damaged logs and logs spanning more than 24 hours are exit 2, and
+  log or scorecard strings are filtered before they reach the terminal. See `docs/REFERENCE.md#input-limits`.
 
 ## Code, docs and fixtures
 
-- `README.md` documents CLI commands, scorecards, SITL replay, fault profiles, regression gates and batch diffs.
+- `README.md` is the short landing page; `docs/REFERENCE.md` documents every CLI command, scorecards, SITL replay, fault profiles, regression gates, batch diffs and input limits.
 - `hil_bridge/README.md` documents the UNO R4 WiFi shield wiring, binary wire protocol, safety behavior and bench bring-up checks.
 - `src/flight_time_machine/cli.py` defines the `ftm` commands (`analyze`, `replay`, `inject`, `diff`, `diff-batch`, `plan`, `trim`, `profiles`, `selftest`, `hil`).
+- `src/flight_time_machine/guards.py` holds the limits for untrusted input (time span, grid sizes, JSON depth), terminal text filtering and program lookup that never uses the current directory.
 - `src/flight_time_machine/ingest/` reads ArduPilot `.bin`, PX4 `.ulg` and companion JSONL timelines. `metrics/`, `profiles.py` and `scorecard.py` grade each flight.
 - `src/flight_time_machine/diff.py` evaluates regression gates and batch candidate comparisons; `report/` renders self-contained offline HTML/SVG reports.
 - `src/flight_time_machine/replay/` runs missions and fault profiles in headless ArduCopter SITL.
@@ -54,7 +62,8 @@ and single diffs, repository hygiene checks, and byte-for-byte parity between
 the compiled C99 firmware core and the Python mock. A second job builds that
 core with AddressSanitizer and UndefinedBehaviorSanitizer and repeats the
 comparison, including 6000 random operations. A third job builds the sdist and
-wheel, runs `twine check`, and runs the installed wheel on Python 3.10 and 3.13.
+wheel with hash-pinned tools, runs `twine check`, and runs the installed wheel (including
+`ftm selftest --require-firmware`) on Python 3.10 and 3.13.
 `.github/workflows/release.yml` publishes tagged releases. Tests that need previously
 generated logs in `runs/` skip on a fresh checkout.
 

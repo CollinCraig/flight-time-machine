@@ -5,6 +5,33 @@ repository; the format is loosely based on [Keep a Changelog](https://keepachang
 
 ## Unreleased
 
+### Security
+
+Fixes for a December 2026 security audit. Each finding has a regression test in
+`tests/test_hardening.py`.
+
+- A FMT record with a Length under the 3-byte header no longer hangs `analyze`, `trim`, `diff`
+  and `plan`: the reader refuses any record that does not advance and the command exits 2.
+- Logs whose timestamps cover more than 24 hours are refused, every resampled time axis is
+  capped, and fault windows from `--fault-window` or a `.run.json` are cut to the log. A 1.3 KB
+  log or a 49-byte run record can no longer allocate 8 to 16 GB or print PASS after doing so.
+- `ftm selftest` compiles only the firmware sources shipped in the package (they are now in the
+  wheel), never C from the current directory.
+- `wsl.exe` comes from the Windows system folder and compilers from PATH by absolute path, never
+  from the current directory; the CLI also sets `NoDefaultCurrentDirectoryInExePath=1` on Windows.
+- Strings from `.ulg` files and scorecard JSON can no longer write terminal escape sequences;
+  every printed line is filtered, and a scorecard JSON with an unknown status or a non-numeric
+  score is refused.
+- `--json` always prints one JSON object, even when the result is nested too deeply to build;
+  scorecard JSON nested more than 32 levels is refused.
+- Flight detection is linear in the number of arm and disarm events (16,000 pairs: 113 s before,
+  about 2 s now).
+- A damaged ArduPilot log no longer floods stderr: pymavlink is silenced, a log with more than
+  1 percent unparseable bytes is exit 2, and smaller damage is noted in the scorecard.
+- Release and CI builds install `build`, `twine` and `hatchling` from a hash-pinned requirements
+  file and build without isolation; `hatchling` is pinned to 1.33.0; every CI action is pinned to
+  a commit SHA; the CI wheel job runs `ftm selftest --require-firmware` from an empty directory.
+
 ### Added
 
 - `examples/logs/sitl_hover_gps_dropout.bin`: the tracked SITL hover timeline flown again in
@@ -20,6 +47,8 @@ repository; the format is loosely based on [Keep a Changelog](https://keepachang
 
 ### Changed
 
+- README rewritten as a short landing page; the full detail moved to `docs/REFERENCE.md`. Install
+  instructions point at GitHub until the PyPI release is published.
 - Regression gates fail on missing data instead of passing; exit status is kept when stdout is
   closed early; replay stops on SIM STOP.
 - Reports, outputs and input checks were hardened, with 101 added regression tests.

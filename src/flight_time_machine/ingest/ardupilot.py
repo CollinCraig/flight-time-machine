@@ -1,13 +1,18 @@
 """ArduPilot DataFlash (.bin) reader built on pymavlink's DFReader."""
 from __future__ import annotations
 
+import contextlib
+import io
 import math
+import os
+import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
 from pymavlink import DFReader, mavutil
 
+from ..guards import log_text
 from .model import Event, FlightLog, make_stream
 
 # AP_Logger LogErrorSubsystem values that matter for a health verdict.
@@ -27,9 +32,90 @@ WANTED = [
 ]
 
 
+# A damaged log is refused when more than this share of it is not valid records. pymavlink itself
+# ignores up to 528 bytes of trailing garbage (a block-based log ends with up to 249 bytes of padding).
+MAX_UNPARSED_FRACTION = 0.01
+TRAILING_ALLOWANCE = 528
+
+
+class DamagedLogError(ValueError):
+    """The log cannot be read safely: a record that does not advance, or too many bytes that are not records."""
+
+
+class _ProgressReader(DFReader.DFReader_binary):
+    """``DFReader_binary`` that refuses a record which does not move the read position forward.
+
+    pymavlink trusts the Length a FMT record declares. A Length under the 3-byte record header
+    moves the read position back onto the same record, and the reader then loops forever: a
+    181-byte file used to hang ``ftm analyze``, ``trim``, ``diff`` and ``plan``.
+    """
+
+    def _parse_next(self):
+        before = self.offset
+        message = super()._parse_next()
+        if message is not None and (self.offset <= before or message.fmt.len < 3):
+            raise DamagedLogError("damaged log: a FMT record declares a message shorter than its 3-byte header")
+        return message
+
+
 def _open(path: Path):
     """A DataFlash reader. The file is opened as a binary log whatever its name is."""
-    return DFReader.DFReader_binary(str(path), zero_time_base=False)
+    return _ProgressReader(str(path), zero_time_base=False)
+
+
+@contextmanager
+def _quiet():
+    """Silence pymavlink while it reads.
+
+    pymavlink prints one line per damaged byte, from Python and from its C indexer, and some
+    of it goes to stdout. 300 KB of zero padding used to write 8 MB to stderr. The damage is
+    measured from the index instead (``_unparsed_bytes``) and reported once.
+    """
+    sink = _Discard()
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink), _stderr_fd_silenced():
+        yield
+
+
+class _Discard(io.TextIOBase):
+    """A text stream that keeps nothing."""
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+
+@contextmanager
+def _stderr_fd_silenced():
+    """Point file descriptor 2 at the null device, for text written by compiled code."""
+    try:
+        sys.__stderr__.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        saved = os.dup(2)
+    except OSError:          # no stderr at all (pythonw): nothing to silence
+        yield
+        return
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 2)
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(null)
+
+
+def _unparsed_bytes(reader) -> int:
+    """Bytes of the file that the index does not cover with a record of a known format."""
+    index, size = getattr(reader, "offsets", None), getattr(reader, "data_len", None)
+    if not isinstance(index, list) or not isinstance(size, int):
+        return 0          # not a pymavlink reader (a test double): nothing to measure
+    covered = 0
+    for mtype, offsets in enumerate(index):
+        fmt = reader.formats.get(mtype)
+        if offsets and fmt is not None:
+            covered += len(offsets) * max(int(fmt.len), 0)
+    return max(0, size - covered)
 
 
 def _f(msg, name, default=math.nan):
@@ -42,10 +128,7 @@ def _f(msg, name, default=math.nan):
         return default
 
 
-def _text(value) -> str:
-    if isinstance(value, bytes):
-        value = value.decode("ascii", "replace")
-    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in str(value)).strip()
+_text = log_text
 
 
 def load(path: str | Path) -> FlightLog:
@@ -53,18 +136,37 @@ def load(path: str | Path) -> FlightLog:
     path = Path(path)
     # Release the memory map before the next comparison, even on a parse error.
     with _reader(path) as reader:
-        return _read_flight(path, reader)
+        log = _read_flight(path, reader)
+    unparsed = reader.unparsed_bytes
+    if unparsed:
+        log.notes.append(f"{unparsed:,} bytes of the log are not valid records and were skipped")
+    return log
 
 
 @contextmanager
 def _reader(path: Path):
-    reader = _open(path)
+    """An open reader, with pymavlink silenced and a damaged file refused.
+
+    The reader gets an ``unparsed_bytes`` attribute: the bytes that are not records. More
+    than 1 percent of the file (and more than the trailing padding pymavlink tolerates) is
+    an error, not a log with a few skipped bytes.
+    """
     try:
-        yield reader
-    finally:
-        close = getattr(reader, "close", None)
-        if close is not None:
-            close()
+        with _quiet():
+            reader = _open(path)
+            try:
+                reader.unparsed_bytes = unparsed = _unparsed_bytes(reader)
+                size = reader.data_len if isinstance(getattr(reader, "data_len", None), int) else 0
+                if unparsed > max(TRAILING_ALLOWANCE, MAX_UNPARSED_FRACTION * size):
+                    raise DamagedLogError(f"damaged log: {unparsed:,} of {size:,} bytes "
+                                          f"({100.0 * unparsed / max(size, 1):.1f} percent) are not valid records")
+                yield reader
+            finally:
+                close = getattr(reader, "close", None)
+                if close is not None:
+                    close()
+    except DamagedLogError as error:
+        raise DamagedLogError(f"{path.name}: {error}") from None
 
 
 def _read_flight(path: Path, reader) -> FlightLog:
@@ -241,7 +343,7 @@ def trim(path: str | Path, out: str | Path, keep: list[str] | None = None) -> di
             if kind in wanted:
                 kept += raw
             else:
-                dropped[kind] += len(raw)
+                dropped[_text(kind)] += len(raw)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(kept))
     return {"bytes_in": path.stat().st_size, "bytes_out": len(kept),
