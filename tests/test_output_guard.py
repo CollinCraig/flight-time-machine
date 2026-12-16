@@ -36,9 +36,9 @@ def log(sitl_fixture, tmp_path) -> Path:
 
 
 @pytest.fixture()
-def scorecards(repo_root, tmp_path) -> tuple[Path, Path]:
-    source = repo_root / "runs" / "nominal_scorecard.json"
-    return Path(shutil.copy(source, tmp_path / "base.json")), Path(shutil.copy(source, tmp_path / "cand.json"))
+def scorecards(sitl_scorecard, tmp_path) -> tuple[Path, Path]:
+    return (Path(shutil.copy(sitl_scorecard, tmp_path / "base.json")),
+            Path(shutil.copy(sitl_scorecard, tmp_path / "cand.json")))
 
 
 def refused(capsys, protected: list[Path], *argv) -> str:

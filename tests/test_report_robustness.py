@@ -111,12 +111,12 @@ def test_xy_chart_and_landing_scatter_accept_missing_points():
     {"t": [0.0, 1.0], "v": [None, None]},
     {"t": [0.0, 1.0], "v": [-1.7e308, 1.7e308]},
 ])
-def test_diff_html_from_a_crafted_scorecard_ends(repo_root, tmp_path, series):
+def test_diff_html_from_a_crafted_scorecard_ends(sitl_scorecard, tmp_path, series):
     """The reported hang: ``ftm diff A B --html-out`` on a scorecard with an unplottable series.
 
     It runs in a child process with a time limit, because the old code never returned.
     """
-    scorecard = json.loads((repo_root / "runs" / "nominal_scorecard.json").read_text(encoding="utf-8"))
+    scorecard = json.loads(sitl_scorecard.read_text(encoding="utf-8"))
     for key in scorecard["series"]:
         scorecard["series"][key] = series
     crafted = tmp_path / "crafted.json"
@@ -197,8 +197,8 @@ def test_report_shows_na_for_a_null_flight_value(sitl_analysis):
     assert "max altitude n/a m" in out.getvalue()
 
 
-def test_diff_card_survives_null_values_in_either_scorecard(repo_root, tmp_path):
-    source = json.loads((repo_root / "runs" / "nominal_scorecard.json").read_text(encoding="utf-8"))
+def test_diff_card_survives_null_values_in_either_scorecard(sitl_scorecard, tmp_path):
+    source = json.loads(sitl_scorecard.read_text(encoding="utf-8"))
     paths = list(_numeric_leaves({key: source[key] for key in ("flight", "metrics", "fault_window", "score")
                                   if key in source}))
     assert len(paths) > 50

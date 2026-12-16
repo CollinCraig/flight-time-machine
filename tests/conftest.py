@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import synth  # noqa: E402  (tests/synth.py)
 
-from flight_time_machine.scorecard import AnalyzeOptions, analyze_file  # noqa: E402
+from flight_time_machine.scorecard import AnalyzeOptions, analyze_file, write_json  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -39,6 +39,16 @@ def companion_file(tmp_path_factory) -> Path:
 @pytest.fixture(scope="session")
 def sitl_analysis(sitl_fixture):
     return analyze_file(sitl_fixture, AnalyzeOptions(battery_profile="lipo-4s"))
+
+
+@pytest.fixture(scope="session")
+def sitl_scorecard(sitl_analysis, tmp_path_factory) -> Path:
+    """The scorecard of the tracked SITL flight, written as ``ftm analyze --json-out`` writes it.
+
+    Tests that need a scorecard file use this one: runs/ is not in the repository, so a test that
+    reads a scorecard from there fails on a fresh checkout. Copy it before changing it.
+    """
+    return write_json(sitl_analysis.scorecard, tmp_path_factory.mktemp("scorecard") / "sitl_hover_scorecard.json")
 
 
 @pytest.fixture(scope="session")

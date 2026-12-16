@@ -174,18 +174,18 @@ def test_a_damaged_px4_parameter_is_skipped_not_fatal():
 
 
 # ---- diff ---------------------------------------------------------------------------------------------
-def _scorecard(repo_root: Path, tmp_path: Path, name: str, **estimator) -> Path:
-    data = json.loads((repo_root / "runs" / "nominal_scorecard.json").read_text(encoding="utf-8"))
+def _scorecard(source: Path, tmp_path: Path, name: str, **estimator) -> Path:
+    data = json.loads(source.read_text(encoding="utf-8"))
     data["metrics"]["estimator"].update(estimator)
     path = tmp_path / name
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
 
-def test_a_difference_that_overflows_is_a_fail_not_a_crash(capsys, repo_root, tmp_path):
+def test_a_difference_that_overflows_is_a_fail_not_a_crash(capsys, sitl_scorecard, tmp_path):
     """The two values are finite and their difference is not. The card could not be written before."""
-    base = _scorecard(repo_root, tmp_path, "base.json", max_ratio=-1.7e308)
-    cand = _scorecard(repo_root, tmp_path, "cand.json", max_ratio=1.7e308)
+    base = _scorecard(sitl_scorecard, tmp_path, "base.json", max_ratio=-1.7e308)
+    cand = _scorecard(sitl_scorecard, tmp_path, "cand.json", max_ratio=1.7e308)
     out = tmp_path / "card.json"
     code, text, _err = run(capsys, "diff", base, cand, "--json-out", out, "--html-out", tmp_path / "card.html")
     assert code == 1 and "verdict: FAIL" in text, "a gate failure must be reported as one (exit 1), not as exit 2"
@@ -195,12 +195,12 @@ def test_a_difference_that_overflows_is_a_fail_not_a_crash(capsys, repo_root, tm
     assert (tmp_path / "card.html").read_text(encoding="utf-8").rstrip().endswith("</html>")
 
 
-def test_numbers_too_large_for_a_float_are_no_measurement(repo_root, tmp_path):
+def test_numbers_too_large_for_a_float_are_no_measurement(sitl_scorecard, tmp_path):
     assert diff._finite(10 ** 400) is False and diff._finite(10 ** 300) is True
     assert diff._finite(True) is False and diff._finite(math.nan) is False and diff._finite("1") is False
     assert diff._delta(1.0, None, 4) is None and diff._delta(1.0, 3.5, 4) == 2.5
     assert diff._delta(-1.7e308, 1.7e308, 4) is None
-    cand = _scorecard(repo_root, tmp_path, "huge.json", max_ratio=10 ** 400)
+    cand = _scorecard(sitl_scorecard, tmp_path, "huge.json", max_ratio=10 ** 400)
     with pytest.raises(diff.DiffError, match="invalid estimator.max_ratio"):
         diff.load_side(cand)
 
