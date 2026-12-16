@@ -1,11 +1,71 @@
 # Flight Time-Machine
 
 [![CI](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/flight-time-machine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-Take a flight log, score its health, fly it again in a simulator with a fault switched on, and
-get a pass/fail card that says whether the simulated flight passed your recovery gates. Use it
-when checking parameter changes, firmware updates or fault recovery in ArduCopter SITL before
-heading to the field.
+Catch flight-controller regressions before the next flight: deterministic health scorecards,
+replay diffs and CI gates for ArduPilot `.bin` and PX4 `.ulg` logs. Give `ftm` a baseline log and
+a candidate log, and it grades both, checks the candidate against regression gates, and exits
+with status 1 when a gate fails.
+
+![Regression diff card: baseline sitl_hover.bin passes, candidate sitl_hover_gps_dropout.bin fails 2 of 6 gates (EKF failsafe events 0 to 2, airborne time without an absolute position 0 to 1.2 s)](https://raw.githubusercontent.com/CollinCraig/flight-time-machine/main/docs/assets/scorecard-diff-preview.png)
+
+The diff card above is the top of the HTML page that `ftm diff --html-out` writes. Baseline: the
+tracked ArduCopter SITL hover flight. Candidate: the same timeline flown again in ArduCopter SITL
+with the only GPS switched off for 8 s. The EKF failsafe and position-lost gates fail; recovery
+time, altitude overshoot and landing CEP pass. Both logs are in this repository, so the next
+section reproduces it.
+
+## Quickstart
+
+With [uv](https://docs.astral.sh/uv/) installed:
+
+```sh
+git clone --depth 1 https://github.com/CollinCraig/flight-time-machine.git
+cd flight-time-machine
+uvx --from . ftm analyze tests/fixtures/sitl_hover.bin --battery-profile lipo-4s
+uvx --from . ftm diff tests/fixtures/sitl_hover.bin examples/logs/sitl_hover_gps_dropout.bin \
+  --battery-profile lipo-4s --html-out diff.html
+```
+
+The first command prints the scorecard shown in [Quick start](#quick-start). The second prints
+this diff card, writes `diff.html` (the page in the image above), and exits with status 1:
+
+```
+baseline:  sitl_hover.bin  (PASS, score 80.1)
+candidate: sitl_hover_gps_dropout.bin  (FAIL, score 0.0)
+
+  PASS  EKF stability       Highest innovation test ratio                    0.070 ->     0.050 ratio
+  FAIL  EKF stability       EKF failsafe or divergence events                    0 ->         2 count
+        candidate 2 count is above the limit 0 count
+  FAIL  EKF stability       Airborne time without an absolute position       0.000 ->     1.200 s
+        candidate 1.2 s is above the limit 0.5 s
+  PASS  Recovery time       Recovery time after the fault clears               n/a ->     1.300 s
+  PASS  Altitude overshoot  Highest altitude above target                    0.119 ->     0.074 m
+  PASS  Landing CEP         Landing CEP50                                    3.510 ->     4.260 cm
+
+verdict: FAIL  (2 of 6 gates failed: EKF failsafe or divergence events (candidate 2 count is above the limit 0 count); Airborne time without an absolute position (candidate 1.2 s is above the limit 0.5 s))
+```
+
+The candidate came from ArduCopter V4.7.2 SITL and the baseline from V4.8.0-dev, so treat the
+small differences in the passing gates as run-to-run and version noise, not as findings.
+The candidate was made with
+`ftm inject --log tests/fixtures/sitl_hover.bin --profile gps-dropout --onset 8 --duration 8 --out runs/gps_dropout_raw.bin`,
+then shrunk with `ftm trim`; the image is rendered from the HTML page by
+[docs/assets/render_preview.py](docs/assets/render_preview.py).
+
+To install the `ftm` command without cloning:
+
+```sh
+uvx --from git+https://github.com/CollinCraig/flight-time-machine.git ftm --help     # run once, nothing installed
+pipx install git+https://github.com/CollinCraig/flight-time-machine.git              # or install it as a tool
+```
+
+`flight-time-machine` is not on PyPI yet. Once a release is published there,
+`pip install flight-time-machine` installs the same command.
+
+## What it does
 
 `ftm` is one command-line tool with three jobs:
 
@@ -22,13 +82,48 @@ heading to the field.
    PC-only serial fault-injection target today (not yet run on a board or wired to an autopilot;
    see [Limits](#limits) and [hil_bridge/README.md](hil_bridge/README.md)).
 
+Use it when checking parameter changes, firmware updates or fault recovery in ArduCopter SITL
+before heading to the field.
+
 Nothing in this repository has been verified on a real aircraft. Normal operation requires no
 Internet connection (SITL runs over localhost TCP), and HTML reports are single files with inline
 SVG charts and no external resources.
 
+### How it fits together
+
+```
+flight log (.bin / .ulg) ──> ingest ──> metrics ──> scorecard (JSON + HTML)
+                                                        │
+baseline scorecard ─────────────────────────────────> diff ──> gate verdict, exit status, diff card
+                                                        ^
+recorded timeline ──> replay in ArduCopter SITL ──> new log (optionally with an injected fault)
+```
+
+`ingest/` reads the log formats, `metrics/` measures each subsystem, `scorecard.py` grades the
+measurements against thresholds, `diff.py` applies the regression gates, `replay/` drives the
+simulator and the fault profiles, and `report/` writes the offline HTML pages. The analysis and
+the diff are pure functions of their inputs (see
+[What "deterministic" means here](#what-deterministic-means-here)).
+
+### Use it as a CI gate
+
+The exit status is the gate: 0 when every gate passes, 1 when one fails or cannot be graded, 2 on
+unusable input. A GitHub Actions step that compares a new flight with a stored baseline:
+
+```yaml
+- run: pipx install git+https://github.com/CollinCraig/flight-time-machine.git
+- run: ftm diff baseline.bin candidate.bin --gates gates.yaml --json-out diff.json --html-out diff.html
+```
+
+Keep `diff.html` as a build artifact to see which gate failed and by how much. See
+[Regression diff cards](#regression-diff-cards) for the gates and the gates file.
+
 ## Install
 
-Requires Python 3.10 or newer (CI tests Python 3.12 on Ubuntu).
+Requires Python 3.10 or newer (CI runs the test suite on Python 3.12 and the built wheel on 3.10
+and 3.13, on Ubuntu).
+
+For development, from a clone:
 
 ```sh
 git clone https://github.com/CollinCraig/flight-time-machine.git
@@ -510,11 +605,22 @@ src/flight_time_machine/
   hil/              HIL protocol, bridge, replay feeder, mock device, self-test, firmware parity
   selfcheck.py      the offline checks behind ftm selftest
 hil_bridge/         Arduino sketch, C99 core, PC test harness, wiring and protocol docs
-examples/           mission, fault, gate and threshold files, a companion timeline
+examples/           mission, fault, gate and threshold files, a companion timeline, a faulted SITL log
+docs/assets/        README preview image and the script that renders it
 tests/              test suite and the tracked SITL log
 llms.txt            compact repository guide for quick orientation
 runs/               your outputs (ignored by git)
 ```
+
+## Releases
+
+Pushing a tag such as `v0.3.0` that matches the version in `pyproject.toml` runs
+[.github/workflows/release.yml](.github/workflows/release.yml): the offline tests, an sdist and
+wheel build, `twine check`, a smoke test of the installed wheel, and a GitHub Release with both
+files attached. Publishing to PyPI uses Trusted Publishing (no API token) and stays switched off
+until a Trusted Publisher is registered on pypi.org for this repository (workflow `release.yml`,
+environment `pypi`) and the repository variable `PYPI_PUBLISH` is set to `true`. Changes are listed
+in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

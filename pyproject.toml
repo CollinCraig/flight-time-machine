@@ -1,20 +1,34 @@
 [build-system]
-requires = ["hatchling>=1.21"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "flight-time-machine"
 version = "0.2.0"
-description = "Post-flight health scorecard for ArduPilot and PX4 logs, ArduCopter SITL replay with fault injection, regression diffs, and an Arduino UNO R4 serial fault-injection target (not yet run on hardware)."
+description = "Deterministic health scorecards, regression diffs and CI gates for ArduPilot .bin and PX4 .ulg flight logs, with ArduCopter SITL replay and fault injection."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Collin Craig" }]
-keywords = ["ardupilot", "px4", "sitl", "hil", "dataflash", "ulog", "flight-log", "fault-injection"]
+keywords = [
+    "ardupilot", "px4", "sitl", "hil", "dataflash", "ulog", "flight-log", "fault-injection",
+    "regression-testing", "drone", "uav",
+]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Testing",
 ]
 dependencies = [
     "numpy>=1.26",
@@ -28,11 +42,20 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
+[project.urls]
+Homepage = "https://github.com/CollinCraig/flight-time-machine"
+Repository = "https://github.com/CollinCraig/flight-time-machine"
+Issues = "https://github.com/CollinCraig/flight-time-machine/issues"
+Changelog = "https://github.com/CollinCraig/flight-time-machine/blob/main/CHANGELOG.md"
+
 [project.scripts]
 ftm = "flight_time_machine.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/flight_time_machine"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.github", "/docs/assets/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

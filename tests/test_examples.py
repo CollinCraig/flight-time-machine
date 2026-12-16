@@ -42,3 +42,18 @@ def test_example_companion_timeline(repo_root):
     assert len(timeline.records) == 9 and timeline.skipped_lines == 0
     assert len(timeline.of("frame")) == 4 and len(timeline.of("landing_target")) == 2
     assert [r.fc_t for r in timeline.of("timesync")] == pytest.approx([41.25, 42.2501, 43.25])
+
+
+def test_example_gps_dropout_log_fails_the_ekf_gates(repo_root, sitl_analysis):
+    """The README preview and quick start compare the tracked fixture with this faulted SITL replay."""
+    from flight_time_machine.scorecard import AnalyzeOptions, analyze_file
+
+    log = repo_root / "examples" / "logs" / "sitl_hover_gps_dropout.bin"
+    candidate = analyze_file(log, AnalyzeOptions(battery_profile="lipo-4s")).scorecard
+    assert candidate["status"] == "FAIL"
+    card = diff.compare(sitl_analysis.scorecard, candidate)
+    assert card["verdict"] == "FAIL"
+    status = {gate["gate"]: gate["status"] for gate in card["gates"]}
+    assert status == {"ekf_max_innovation_ratio": "PASS", "ekf_failsafes": "FAIL", "ekf_position_lost_s": "FAIL",
+                      "recovery_time_s": "PASS", "alt_overshoot_m": "PASS", "landing_cep_cm": "PASS"}
+    assert card["summary"].startswith("2 of 6 gates failed")

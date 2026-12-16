@@ -43,6 +43,7 @@ pytest -v -k "not sitl_e2e"
 - `src/flight_time_machine/hil/` contains the Python serial protocol, replay feeder and mock device.
 - `hil_bridge/firmware/ftm_hil_bridge/` contains the Arduino sketch and C99 core. `hil_bridge/firmware/host_test/` exercises the core on a host computer.
 - `examples/` contains sample missions, fault profiles, regression gates, threshold overrides and a companion timeline.
+- `examples/logs/sitl_hover_gps_dropout.bin` is the `sitl_hover.bin` timeline flown again in ArduCopter SITL with the `gps-dropout` fault; `ftm diff tests/fixtures/sitl_hover.bin examples/logs/sitl_hover_gps_dropout.bin` fails 2 of 6 gates.
 - `tests/fixtures/sitl_hover.bin` is a tracked ArduCopter simulator log. For PX4 tests, `tests/conftest.py` uses `tests/synth.py` to generate a temporary `.ulg` fixture.
 
 ## Verification
@@ -52,7 +53,9 @@ and `gcc` (`.github/workflows/ci.yml`). It exercises both log formats, batch
 and single diffs, repository hygiene checks, and byte-for-byte parity between
 the compiled C99 firmware core and the Python mock. A second job builds that
 core with AddressSanitizer and UndefinedBehaviorSanitizer and repeats the
-comparison, including 6000 random operations. Tests that need previously
+comparison, including 6000 random operations. A third job builds the sdist and
+wheel, runs `twine check`, and runs the installed wheel on Python 3.10 and 3.13.
+`.github/workflows/release.yml` publishes tagged releases. Tests that need previously
 generated logs in `runs/` skip on a fresh checkout.
 
 For live simulator tests, set `FTM_ARDUCOPTER_BIN` to a local ArduCopter SITL
