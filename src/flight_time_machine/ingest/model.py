@@ -14,6 +14,8 @@ Stream names and fields (all optional, a missing stream means "not logged"):
 ``alt``         alt, des_alt (m above the takeoff point), crt, des_crt (m/s climb rate)
 ``ekf``         vel pos hgt mag (innovation test ratios, 1.0 = rejection limit), primary
 ``batt``        volt (V), curr (A), mah (consumed)
+``baro<N>``     alt (m above that sensor's ground reading), press (Pa), temp (degC), healthy (1, 0 or NaN)
+                for barometer instance N, keyed by the sensor ID the log gives
 ``pos``         lat lon (deg), alt (m AMSL), rel_alt (m above home)
 ``local``       n e d (m from the EKF origin), vn ve vd (m/s)
 ``gps``         status (fix type), nsats, hdop, lat lon alt, spd

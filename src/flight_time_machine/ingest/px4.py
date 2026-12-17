@@ -131,6 +131,7 @@ def load(path: str | Path) -> FlightLog:
         if "cell_count" in batt and len(t):
             log.params.setdefault("FTM_CELL_COUNT", float(batt["cell_count"][0]))
 
+    _load_baro(ulog, log)
     _load_estimator(ulog, log)
 
     gps = _topic(ulog, "sensor_gps") or _topic(ulog, "vehicle_gps_position")
@@ -205,6 +206,48 @@ def _param_value(value) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+# International Standard Atmosphere, the model PX4 uses to turn pressure into altitude.
+_ISA_T0_K, _ISA_LAPSE_K_PER_M, _ISA_EXPONENT, _ISA_P0_PA = 288.15, 0.0065, 0.190263, 101325.0
+
+
+def _isa_altitude(press: np.ndarray) -> np.ndarray:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where(press > 0, press / _ISA_P0_PA, np.nan)
+        return (_ISA_T0_K / _ISA_LAPSE_K_PER_M) * (1.0 - np.power(ratio, _ISA_EXPONENT))
+
+
+def pressure_altitude(press_pa: np.ndarray, ref_pa: float) -> np.ndarray:
+    """Height in metres above the level where the pressure is ``ref_pa``.
+
+    Both pressures become ISA altitudes above mean sea level first and the difference is taken
+    after, so the result is right at any field elevation, not just near sea level.
+    """
+    press = np.asarray(press_pa, dtype=float)
+    if not (math.isfinite(ref_pa) and ref_pa > 0):
+        return np.full(len(press), np.nan)
+    return _isa_altitude(press) - float(_isa_altitude(np.array([ref_pa]))[0])
+
+
+def _load_baro(ulog: ULog, log: FlightLog) -> None:
+    """One ``baro<N>`` stream per ``sensor_baro`` instance.
+
+    Every instance is kept under its own multi ID. Each altitude is measured from that sensor's
+    first valid pressure, as ArduPilot measures BARO.Alt from each sensor's ground reading, so two
+    healthy sensors start near zero and only a change in their difference means something.
+    """
+    for inst in range(4):
+        baro = _topic(ulog, "sensor_baro", inst)
+        if baro is None:
+            continue
+        t, press = _seconds(baro), _col(baro, "pressure")
+        valid = press[np.isfinite(press) & (press > 0)]
+        ref = float(valid[0]) if len(valid) else math.nan
+        errors = _col(baro, "error_count", np.nan)
+        healthy = np.where(np.isnan(errors), np.nan, (errors == 0).astype(float))
+        log.streams[f"baro{inst}"] = {"t": t, "alt": pressure_altitude(press, ref), "press": press,
+                                      "temp": _col(baro, "temperature"), "healthy": healthy}
 
 
 def _load_estimator(ulog: ULog, log: FlightLog) -> None:

@@ -21,13 +21,15 @@ EPILOG = """examples:
   ftm diff runs/nominal.bin runs/gps_dropout.bin --json-out diff.json --html-out diff.html
   ftm diff-batch runs/nominal.bin runs/gps_dropout.bin runs/sag.bin --json-out "diff-{index}.json"
   ftm replay --baseline runs/nominal.bin --candidate runs/gps_dropout.bin --html-out diff.html
+  ftm review flight.bin --json-out review.json --frames-out frames.json --html-out review.html
   ftm hil selftest
   ftm selftest --json
 
 exit status:
   0  success: the command ran and every check it makes passed
   1  a check failed: a regression gate failed or could not be graded, ftm analyze --strict graded
-     the flight FAIL, a self-test step failed, or a HIL feed was not clean
+     the flight FAIL, ftm review found a drift or had too little evidence to clear the flight,
+     a self-test step failed, or a HIL feed was not clean
   2  an error: bad arguments, an unreadable input, a simulator or serial failure
   130 interrupted
 
@@ -336,6 +338,63 @@ def cmd_analyze(args) -> int:
     if (args.strict or _RUN.json_mode) and scorecard["status"] == "FAIL":
         return _finish(EXIT_GATE, "FAIL", "flight_failed", f"the flight graded FAIL (score {scorecard['score']})")
     return _finish(EXIT_OK, scorecard["status"])
+
+
+# ---- review -----------------------------------------------------------------------------------------
+def cmd_review(args) -> int:
+    from .review import FlightReplay, review_file
+    from .review import page as review_page
+    from .review.baro import BaroDriftOptions
+    from .review.contract import validate
+    from .scorecard import write_json
+    _guard_outputs({"the log": args.log}, {"--json-out": args.json_out, "--frames-out": args.frames_out,
+                                           "--html-out": args.html_out})
+    options = BaroDriftOptions(min_shift_m=args.min_shift, smooth_s=args.smooth, hold_s=args.hold)
+    review = review_file(args.log, options)
+    doc = review.document
+    validate(doc, "review")                     # the contract holds before anything is written
+    flight, check = doc["flight"], doc["checks"][0]
+    say(f"{flight['file']}: {flight['autopilot']} log, {fnum_s(flight['duration_s'])} s"
+        + (f", {flight['firmware']}" if flight["firmware"] else ""))
+    _say_damage(doc["notes"])
+    sensors = doc["sensors"]["baro"]
+    if sensors["instances"]:
+        say("barometers: " + ", ".join(f"{sid} ({info['samples']} samples, {info['rate_hz']:g} Hz)"
+                                       for sid, info in sensors["instances"].items())
+            + (f"; reference {sensors['reference']} ({sensors['reference_source']})" if sensors["reference"] else ""))
+    if doc["window"]:
+        say(f"window: {fnum_s(doc['window']['t_start'])} s to {fnum_s(doc['window']['t_end'])} s "
+            f"({doc['window']['source']})")
+    say()
+    say(f"  {check['status']}: {check['summary']}")
+    for finding in doc["findings"]:
+        say(f"  finding: {finding['text']}")
+        say(f"           {finding['evidence']}")
+    say()
+    say(f"verdict: {doc['verdict']}")
+    files = _RUN.data.setdefault("files", {})
+    if args.json_out:
+        files["json"] = str(write_json(doc, args.json_out))
+        say(f"review: {files['json']}")
+    if args.frames_out:
+        frames = FlightReplay(review).document(args.step)
+        validate(frames, "replay")
+        files["frames"] = str(write_json(frames, args.frames_out))
+        say(f"frames: {files['frames']} ({frames['frame_count']} frames every {args.step:g} s)")
+    if args.html_out:
+        files["html"] = str(review_page.write(review, args.html_out, args.step))
+        say(f"page:   {files['html']}")
+    _RUN.data["review"] = doc
+    if doc["verdict"] == "CLEAR":
+        return _finish(EXIT_OK, "CLEAR")
+    if doc["verdict"] == "DRIFT":
+        return _finish(EXIT_GATE, "DRIFT", "drift_found", check["summary"])
+    return _finish(EXIT_GATE, doc["verdict"], "insufficient_evidence", check["summary"])
+
+
+def fnum_s(value) -> str:
+    from .report.page import fnum
+    return fnum(value, ".1f")
 
 
 # ---- replay, inject, diff ---------------------------------------------------------------------------
@@ -780,6 +839,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", action="store_true", help="exit 1 when the overall status is FAIL")
     _add_analysis_options(p)
     p.set_defaults(run=cmd_analyze)
+
+    p = commands.add_parser("review", help="Flight Review: replay one log frame by frame and check for "
+                                           "barometer drift, with a fixed JSON contract")
+    p.add_argument("log", help="flight log: ArduPilot DataFlash .bin or PX4 .ulg")
+    p.add_argument("--json-out", metavar="FILE", help="write the review (schema ftm.flight_review/1)")
+    p.add_argument("--frames-out", metavar="FILE", help="write the replay frames (schema ftm.flight_review.replay/1)")
+    p.add_argument("--html-out", metavar="FILE", help="write one offline HTML page with a replay scrubber")
+    p.add_argument("--step", type=_positive, default=1.0, metavar="SECONDS",
+                   help="replay frame step (default: 1)")
+    p.add_argument("--min-shift", type=_positive, default=0.20, metavar="METRES",
+                   help="smallest sustained change between two barometers reported as drift (default: 0.20)")
+    p.add_argument("--smooth", type=_positive, default=5.0, metavar="SECONDS",
+                   help="trailing mean length for the barometer difference (default: 5)")
+    p.add_argument("--hold", type=_positive, default=3.0, metavar="SECONDS",
+                   help="how long the change must stay above the threshold (default: 3)")
+    p.set_defaults(run=cmd_review)
 
     p = commands.add_parser("replay", help="fly a recorded timeline or a mission in headless SITL; "
                                            "or compare a baseline with a candidate")

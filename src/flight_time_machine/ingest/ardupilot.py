@@ -25,11 +25,14 @@ ERR_SUBSYSTEMS = {
     25: "THRUST_LOSS_CHECK", 26: "FAILSAFE_SENSORS", 27: "FAILSAFE_LEAK", 28: "PILOT_INPUT",
     29: "FAILSAFE_VIBE", 30: "INTERNAL_ERROR", 31: "FAILSAFE_DEADRECKON",
 }
+# A BARO record names its sensor in the I column. ArduPilot supports up to three; anything far above
+# that is a damaged record, not a sensor.
+MAX_BARO_INSTANCES = 8
 EV_ARMED, EV_DISARMED, EV_LAND_COMPLETE_MAYBE, EV_LAND_COMPLETE, EV_NOT_LANDED = 10, 11, 17, 18, 28
 
 WANTED = [
     "IMU", "IMU2", "IMU3", "VIBE", "ATT", "CTUN", "XKF1", "XKF4", "NKF1", "NKF4", "BAT", "BAT2", "CURR",
-    "POS", "GPS", "MODE", "ARM", "EV", "ERR", "MSG", "PARM", "PL", "OF", "SIM", "GUIP", "CMD", "ORGN",
+    "POS", "GPS", "MODE", "ARM", "EV", "ERR", "MSG", "PARM", "PL", "OF", "SIM", "GUIP", "CMD", "ORGN", "BARO",
 ]
 
 
@@ -325,6 +328,12 @@ def _read_flight(path: Path, reader) -> FlightLog:
             if int(_f(msg, "I", 0.0)) == 0:
                 rows["gps"].append((t, msg.Status, _f(msg, "NSats"), _f(msg, "HDop"), msg.Lat, msg.Lng, msg.Alt,
                                     _f(msg, "Spd")))
+        elif kind == "BARO":
+            # One stream per sensor, keyed by the instance the record names. A log with one barometer
+            # has no I column, so that sensor is instance 0. Health is NaN when the log has no H column.
+            inst = int(_f(msg, "I", 0.0))
+            if 0 <= inst < MAX_BARO_INSTANCES:
+                rows[f"baro{inst}"].append((t, _f(msg, "Alt"), _f(msg, "Press"), _f(msg, "Temp"), _f(msg, "H")))
         elif kind == "PL":
             rows["land_target"].append((t, _f(msg, "pX"), _f(msg, "pY"), _f(msg, "TAcq", 1.0)))
         elif kind == "OF":
@@ -388,6 +397,8 @@ def _read_flight(path: Path, reader) -> FlightLog:
         s[name] = make_stream(rows[name], ("t", "ax", "ay", "az", "gx", "gy", "gz"))
     for name in [n for n in rows if n.startswith("vibe")]:
         s[name] = make_stream(rows[name], ("t", "x", "y", "z", "clip"))
+    for name in [n for n in rows if n.startswith("baro")]:
+        s[name] = make_stream(rows[name], ("t", "alt", "press", "temp", "healthy"))
     s["att"] = make_stream(rows["att"], ("t", "roll", "pitch", "yaw", "des_roll", "des_pitch", "des_yaw"))
     s["alt"] = make_stream(rows["alt"], ("t", "alt", "des_alt", "crt", "des_crt", "thr"))
     s["batt"] = make_stream(rows["batt"], ("t", "volt", "curr", "mah", "res", "volt_rest"))

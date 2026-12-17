@@ -76,6 +76,7 @@ an ArduCopter SITL binary ([simulator setup](docs/REFERENCE.md#simulator-setup))
 | Job | Commands | What you get |
 | --- | --- | --- |
 | Score a flight | `ftm analyze` | Vibration, estimator health, battery, control tracking, landing accuracy and companion sync, each PASS, WARN, FAIL or NA with a 0 to 100 score. JSON scorecard and one offline HTML report. |
+| Review a flight | `ftm review` | A barometer drift check that times the change and names the sensor that moved when GPS allows it, plus frame-by-frame replay. JSON with a published schema (TypeScript types included) and one offline HTML page. |
 | Compare flights | `ftm diff`, `ftm diff-batch` | Six regression gates (EKF stability, recovery time, altitude overshoot, landing CEP). Exit 1 when a gate fails or can't be graded. JSON and HTML diff cards. |
 | Replay with faults | `ftm replay`, `ftm inject` | Fly a recorded timeline (or a mission) again in headless ArduCopter SITL, optionally with GPS, optical flow, compass, battery or MAVLink link faults. |
 | HIL groundwork | `ftm hil ...` | A serial fault-injection target for an Arduino UNO R4 WiFi. The C99 firmware core is compiled on a PC and checked byte for byte against a Python mock ([how the differential testing works](hil_bridge/README.md#tests)). It hasn't run on a board or been wired to an autopilot yet. |

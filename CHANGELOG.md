@@ -5,6 +5,17 @@ repository; the format is loosely based on [Keep a Changelog](https://keepachang
 
 ## Unreleased
 
+### Added
+
+- `ftm review LOG`: Flight Review. A cross-sensor barometer drift check with onset, ramp and
+  persistence, GPS attribution of the sensor that moved, and explicit `INSUFFICIENT` and
+  `UNSUPPORTED` verdicts. Writes a review JSON (`ftm.flight_review/1`), fixed-step replay frames
+  that never look ahead (`ftm.flight_review.replay/1`) and an offline HTML page with a replay
+  slider. Both schemas ship in the package; `contract/flight-review.ts` mirrors them for
+  TypeScript with a dependency-free checker.
+- The ArduPilot reader keeps every `BARO` instance (`baro<N>` streams) and the PX4 reader every
+  `sensor_baro` instance, each under the ID the log gives it.
+
 ### Security
 
 Fixes for a December 2026 security audit. Each finding has a regression test in

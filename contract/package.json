@@ -1,0 +1,8 @@
+{
+  "name": "ftm-flight-review-contract",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript types and a dependency-free checker for the ftm review JSON documents.",
+  "engines": {"node": ">=22.18"},
+  "scripts": {"check": "node check-flight-review.ts"}
+}

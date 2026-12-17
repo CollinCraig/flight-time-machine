@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ftm.flight_review/1",
+  "title": "Flight Review document",
+  "description": "One reviewed flight: sensor inventory keyed by the sensor IDs in the log, the barometer drift check, plain findings and the flight events. Written by ftm review --json-out.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "flight", "window", "sensors", "checks", "findings", "events", "verdict", "options", "notes", "damage"],
+  "properties": {
+    "schema": {"const": "ftm.flight_review/1"},
+    "version": {"type": "string"},
+    "flight": {"$ref": "#/$defs/flight"},
+    "window": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/window"}]},
+    "sensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baro"],
+      "properties": {"baro": {"$ref": "#/$defs/baroSensors"}}
+    },
+    "checks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/check"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "verdict": {"enum": ["DRIFT", "CLEAR", "INSUFFICIENT", "UNSUPPORTED"]},
+    "options": {"$ref": "#/$defs/options"},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "damage": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "sensorId": {"type": "string", "pattern": "^[0-9]+$"},
+    "number": {"type": "number"},
+    "numberOrNull": {"type": ["number", "null"]},
+    "flight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "file", "autopilot", "firmware", "duration_s", "t_arm", "t_disarm", "sha256", "bytes"],
+      "properties": {
+        "id": {"type": "string"},
+        "file": {"type": "string"},
+        "autopilot": {"enum": ["ardupilot", "px4"]},
+        "firmware": {"type": "string"},
+        "duration_s": {"type": "number", "minimum": 0},
+        "t_arm": {"$ref": "#/$defs/numberOrNull"},
+        "t_disarm": {"$ref": "#/$defs/numberOrNull"},
+        "sha256": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^[0-9a-f]{64}$"}]},
+        "bytes": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t_start", "t_end", "source", "calibration_t"],
+      "properties": {
+        "t_start": {"type": "number"},
+        "t_end": {"type": "number"},
+        "source": {"enum": ["armed", "whole_log"]},
+        "calibration_t": {"$ref": "#/$defs/numberOrNull"}
+      }
+    },
+    "baroInstance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["samples", "rate_hz", "t_first", "t_last", "finite_alt_samples", "unhealthy_samples"],
+      "properties": {
+        "samples": {"type": "integer", "minimum": 1},
+        "rate_hz": {"type": "number", "minimum": 0},
+        "t_first": {"type": "number"},
+        "t_last": {"type": "number"},
+        "finite_alt_samples": {"type": "integer", "minimum": 0},
+        "unhealthy_samples": {"type": "integer", "minimum": 0}
+      }
+    },
+    "baroSensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["instances", "reference", "reference_source"],
+      "properties": {
+        "instances": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/sensorId"},
+          "additionalProperties": {"$ref": "#/$defs/baroInstance"}
+        },
+        "reference": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sensorId"}]},
+        "reference_source": {"enum": [null, "BARO_PRIMARY", "lowest_id", "only_sensor"]}
+      }
+    },
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "instance", "status", "reason", "samples", "baseline_offset_m", "noise_sd_m", "threshold_m", "peak_shift_m", "final_shift_m", "detected_t", "onset_t", "onset_after_arm_s", "ramp_end_t", "ramp_rate_m_s", "shape", "persistent"],
+      "properties": {
+        "reference": {"$ref": "#/$defs/sensorId"},
+        "instance": {"$ref": "#/$defs/sensorId"},
+        "status": {"enum": ["drift", "no_drift", "insufficient_evidence"]},
+        "reason": {"type": "string"},
+        "samples": {"type": "integer", "minimum": 0},
+        "baseline_offset_m": {"$ref": "#/$defs/numberOrNull"},
+        "noise_sd_m": {"$ref": "#/$defs/numberOrNull"},
+        "threshold_m": {"$ref": "#/$defs/numberOrNull"},
+        "peak_shift_m": {"$ref": "#/$defs/numberOrNull"},
+        "final_shift_m": {"$ref": "#/$defs/numberOrNull"},
+        "detected_t": {"$ref": "#/$defs/numberOrNull"},
+        "onset_t": {"$ref": "#/$defs/numberOrNull"},
+        "onset_after_arm_s": {"$ref": "#/$defs/numberOrNull"},
+        "ramp_end_t": {"$ref": "#/$defs/numberOrNull"},
+        "ramp_rate_m_s": {"$ref": "#/$defs/numberOrNull"},
+        "shape": {"enum": [null, "ramp", "step"]},
+        "persistent": {"type": ["boolean", "null"]}
+      }
+    },
+    "attribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "instance", "changes_m", "reason"],
+      "properties": {
+        "method": {"enum": ["gps_altitude", "none"]},
+        "instance": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sensorId"}]},
+        "changes_m": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/sensorId"},
+          "additionalProperties": {"$ref": "#/$defs/numberOrNull"}
+        },
+        "reason": {"type": "string"}
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "summary", "pairs", "drifting_instance", "attribution"],
+      "properties": {
+        "id": {"const": "baro_divergence"},
+        "status": {"enum": ["drift", "no_drift", "insufficient_evidence", "unsupported"]},
+        "summary": {"type": "string"},
+        "pairs": {"type": "array", "items": {"$ref": "#/$defs/pair"}},
+        "drifting_instance": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sensorId"}]},
+        "attribution": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/attribution"}]}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "check", "severity", "sensor", "instance", "pair", "t", "t_after_arm_s", "text", "evidence"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^baro_divergence:[0-9]+:[0-9]+$"},
+        "check": {"const": "baro_divergence"},
+        "severity": {"enum": ["warning"]},
+        "sensor": {"const": "baro"},
+        "instance": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sensorId"}]},
+        "pair": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/sensorId"}},
+        "t": {"type": "number"},
+        "t_after_arm_s": {"$ref": "#/$defs/numberOrNull"},
+        "text": {"type": "string"},
+        "evidence": {"type": "string"}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "kind", "detail", "code"],
+      "properties": {
+        "t": {"type": "number"},
+        "kind": {"enum": ["arm", "disarm", "mode", "failsafe", "failsafe_clear", "error", "lane_switch", "takeoff", "land"]},
+        "detail": {"type": "string"},
+        "code": {"$ref": "#/$defs/numberOrNull"}
+      }
+    },
+    "options": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline_s", "smooth_s", "min_shift_m", "k_sigma", "hold_s", "settle_s", "min_window_s", "max_ramp_s", "fit_step_s", "min_gps_samples", "gps_window_s"],
+      "properties": {
+        "baseline_s": {"$ref": "#/$defs/number"},
+        "smooth_s": {"$ref": "#/$defs/number"},
+        "min_shift_m": {"$ref": "#/$defs/number"},
+        "k_sigma": {"$ref": "#/$defs/number"},
+        "hold_s": {"$ref": "#/$defs/number"},
+        "settle_s": {"$ref": "#/$defs/number"},
+        "min_window_s": {"$ref": "#/$defs/number"},
+        "max_ramp_s": {"$ref": "#/$defs/number"},
+        "fit_step_s": {"$ref": "#/$defs/number"},
+        "min_gps_samples": {"type": "integer", "minimum": 1},
+        "gps_window_s": {"$ref": "#/$defs/number"}
+      }
+    }
+  }
+}

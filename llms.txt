@@ -43,10 +43,11 @@ pytest -v -k "not sitl_e2e"
 
 - `README.md` is the short landing page; `docs/REFERENCE.md` documents every CLI command, scorecards, SITL replay, fault profiles, regression gates, batch diffs and input limits.
 - `hil_bridge/README.md` documents the UNO R4 WiFi shield wiring, binary wire protocol, safety behavior and bench bring-up checks.
-- `src/flight_time_machine/cli.py` defines the `ftm` commands (`analyze`, `replay`, `inject`, `diff`, `diff-batch`, `plan`, `trim`, `profiles`, `selftest`, `hil`).
+- `src/flight_time_machine/cli.py` defines the `ftm` commands (`analyze`, `review`, `replay`, `inject`, `diff`, `diff-batch`, `plan`, `trim`, `profiles`, `selftest`, `hil`).
 - `src/flight_time_machine/guards.py` holds the limits for untrusted input (time span, grid sizes, JSON depth), terminal text filtering and program lookup that never uses the current directory.
 - `src/flight_time_machine/ingest/` reads ArduPilot `.bin`, PX4 `.ulg` and companion JSONL timelines. `metrics/`, `profiles.py` and `scorecard.py` grade each flight.
 - `src/flight_time_machine/diff.py` evaluates regression gates and batch candidate comparisons; `report/` renders self-contained offline HTML/SVG reports.
+- `src/flight_time_machine/review/` is Flight Review: the cross-sensor barometer drift check, deterministic replay frames, and the `ftm.flight_review/1` and `ftm.flight_review.replay/1` JSON schemas with their validator. `contract/flight-review.ts` mirrors the schemas for TypeScript.
 - `src/flight_time_machine/replay/` runs missions and fault profiles in headless ArduCopter SITL.
 - `src/flight_time_machine/hil/` contains the Python serial protocol, replay feeder and mock device.
 - `hil_bridge/firmware/ftm_hil_bridge/` contains the Arduino sketch and C99 core. `hil_bridge/firmware/host_test/` exercises the core on a host computer.

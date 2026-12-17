@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ftm.flight_review.replay/1",
+  "title": "Flight Review replay frames",
+  "description": "Fixed-step frames over one reviewed flight. Each frame holds only what was known at its time. Written by ftm review --frames-out.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "flight_id", "step_s", "t_start", "t_end", "frame_count", "frames"],
+  "properties": {
+    "schema": {"const": "ftm.flight_review.replay/1"},
+    "version": {"type": "string"},
+    "flight_id": {"type": "string"},
+    "step_s": {"type": "number", "exclusiveMinimum": 0},
+    "t_start": {"type": "number"},
+    "t_end": {"type": "number"},
+    "frame_count": {"type": "integer", "minimum": 1},
+    "frames": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/frame"}}
+  },
+  "$defs": {
+    "sensorId": {"type": "string", "pattern": "^[0-9]+$"},
+    "numberOrNull": {"type": ["number", "null"]},
+    "bySensor": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/sensorId"},
+      "additionalProperties": {"$ref": "#/$defs/numberOrNull"}
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "kind", "detail", "code"],
+      "properties": {
+        "t": {"type": "number"},
+        "kind": {"type": "string"},
+        "detail": {"type": "string"},
+        "code": {"$ref": "#/$defs/numberOrNull"}
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "t_since_arm", "armed", "mode", "baro_alt_m", "baro_diff_m", "excursion_m", "state", "events", "findings"],
+      "properties": {
+        "t": {"type": "number"},
+        "t_since_arm": {"$ref": "#/$defs/numberOrNull"},
+        "armed": {"type": "boolean"},
+        "mode": {"type": "string"},
+        "baro_alt_m": {"$ref": "#/$defs/bySensor"},
+        "baro_diff_m": {"$ref": "#/$defs/bySensor"},
+        "excursion_m": {"$ref": "#/$defs/bySensor"},
+        "state": {"enum": ["no_check", "outside", "baseline", "nominal", "watch", "drift"]},
+        "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+        "findings": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

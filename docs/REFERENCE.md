@@ -31,6 +31,7 @@ regression gates, batch diffs, the HIL bridge, input limits, tests and releases.
 | `ftm diff BASELINE CANDIDATE` | Regression diff card. Each side is a log (`.bin`, `.ulg`) or a scorecard JSON. |
 | `ftm diff-batch BASELINE CANDIDATE ...` | Compare several candidates in order against one baseline. |
 | `ftm replay --baseline A --candidate B` | Compare mode: the same diff card. A missing candidate log is flown first (`--refly` re-flies an existing one). |
+| `ftm review LOG` | Flight Review: check for barometer drift and replay the flight frame by frame. `--json-out`, `--frames-out`, `--html-out`, `--step`, `--min-shift`, `--smooth`, `--hold`. See [Flight Review](#flight-review). |
 | `ftm plan LOG` | Print the replay timeline extracted from a log (`--out FILE` writes YAML or JSON). |
 | `ftm trim LOG --out SMALL.bin` | Shrink an ArduPilot `.bin` log to the records the analysis reads. |
 | `ftm profiles` | List built-in fault profiles, missions and battery profiles. |
@@ -51,7 +52,7 @@ Option groups shared by several commands (`ftm COMMAND --help` lists them all):
 `--json-out`. `hil monitor` takes `--seconds` (default 5).
 
 No output file may replace an input: `ftm` refuses to start when `--json-out`, `--html-out`,
-`--out`, `--console-log` or `--save-plan` names an input log, its `.run.json`, a thresholds,
+`--frames-out`, `--out`, `--console-log` or `--save-plan` names an input log, its `.run.json`, a thresholds,
 gates or companion file, or another output (including other spellings of the same path and
 links to it).
 
@@ -400,6 +401,55 @@ candidates, `ftm` reloads the baseline. If the pre-read and post-read snapshots 
 differ during a comparison, `ftm` exits `2`. Keep inputs stable during a run. Nothing is cached
 across separate commands.
 
+## Flight Review
+
+`ftm review LOG` reads an ArduPilot `.bin` or PX4 `.ulg` log, runs the cross-sensor barometer
+drift check, and can write three files:
+
+| Option | File | Schema |
+| --- | --- | --- |
+| `--json-out` | The review: flight, barometer inventory, the check, findings, events | `ftm.flight_review/1` |
+| `--frames-out` | Replay frames every `--step` seconds (default 1) | `ftm.flight_review.replay/1` |
+| `--html-out` | One offline page: barometer traces, the finding, a replay slider | |
+
+Both JSON schemas ship in the package (`src/flight_time_machine/review/schema/`). The command
+checks its own output against them before writing. `contract/flight-review.ts` mirrors them as
+TypeScript types with a dependency-free checker; with Node 22.18 or later,
+`node contract/check-flight-review.ts review.json frames.json` checks both files.
+
+**Sensor instances keep their IDs.** Barometers are read one stream per sensor (`BARO` records
+by their `I` column, `sensor_baro` topics by multi ID) and are keyed by that ID as a string, so
+a log with barometers 0 and 2 reports `"0"` and `"2"`. Nothing is merged or overwritten.
+
+**How the check works.** The barometer named by `BARO_PRIMARY` (or the lowest ID) is the
+reference. For every other barometer the check takes the difference between the two altitudes
+inside the analysis window: armed time, starting after the last `BARO*_GND_PRESS` change, since
+a ground calibration alone can move the difference by 0.2 m. The median of the first 10 s is
+the baseline. A drift is a 5 s trailing mean that stays at least 0.20 m (and at least six
+standard errors) from the baseline for 3 s. The onset and ramp come from a least squares fit of
+a level, a linear ramp and a new level. The result says whether the offset stayed until the end
+of the window.
+
+**Which sensor moved.** Two barometers only show that they disagree. The check compares each one
+with GPS altitude (3D fix) in 20 s windows just before the onset and just after the ramp. When
+exactly one barometer moved against GPS, it is named; otherwise `drifting_instance` is null and
+the attribution says why.
+
+**Verdicts and exit status.** `DRIFT` (exit 1), `CLEAR` (exit 0), `INSUFFICIENT` (one
+barometer, too short a window, too few samples; exit 1) and `UNSUPPORTED` (no barometer data;
+exit 1). Only a clear check is exit 0, as with the gates.
+
+**Replay frames.** A frame at time t holds the last barometer samples at or before t, the
+trailing mean the check had by then, a state (`outside`, `baseline`, `nominal`, `watch`,
+`drift`, or `no_check`), the events since the previous frame and the findings already raised.
+Frames never look ahead: a test checks that a frame equals the one computed from the same log
+cut off at that time. The last frame is at or after the end of the log, so every event appears
+in exactly one frame.
+
+Limits: the check was designed from simulated logs with little barometer noise. Real vehicles
+have more noise, temperature effects and GPS altitude error, so the 0.20 m default may need
+`--min-shift`, `--smooth` or `--hold` to suit them.
+
 ## HIL bridge
 
 `hil_bridge/` holds the Arduino UNO R4 WiFi sketch and plain C99 device core;
@@ -531,9 +581,11 @@ src/flight_time_machine/
   replay/           SITL process control, MAVLink vehicle, mission plans, faults, link impairment, runner
   diff.py           regression gates, batch comparison and the diff card document
   report/           offline HTML pages and inline SVG charts
+  review/           Flight Review: barometer drift check, replay frames, JSON schemas and their validator
   hil/              HIL protocol, bridge, replay feeder, mock device, self-test, firmware parity
   selfcheck.py      the offline checks behind ftm selftest
 hil_bridge/         Arduino sketch, C99 core, PC test harness, wiring and protocol docs
+contract/           TypeScript types and checker for the Flight Review JSON schemas
 examples/           mission, fault, gate and threshold files, a companion timeline, a faulted SITL log
 docs/               this reference; assets/ holds the README preview image and its render script
 tests/              test suite and the tracked SITL log
